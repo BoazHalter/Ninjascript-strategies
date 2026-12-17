@@ -18,7 +18,7 @@ namespace NinjaTrader.NinjaScript.Strategies
         private const int  AddOnQty             = 2;     // Re-add 2 contracts after partial fills
         private const int  BreakoutOffsetTicks  = 2;     // BO StopLimit offset beyond current 1m high/low
         private const int  SarFlipQty           = 6;     // Fixed SAR size when SyncSarToOpenQty = false
-        private const bool SyncSarToOpenQty     = false; // true = always flip to clean BaseQty (3)
+        private const bool SyncSarToOpenQty     = true;  // true = always flip to clean BaseQty (3)
         private const int  MaxPositionQty       = 6;     // Hard cap on open position size
         private const int  ProfitTargetTicks    = 21;    // +5.25 pts partial target (off new average entry)
         private const int  SarTrailTriggerTicks = 25;    // Activate trailing SAR at +25 ticks (+6.25 pts)
@@ -317,7 +317,8 @@ namespace NinjaTrader.NinjaScript.Strategies
                     int absRemaining = Math.Abs(openTrackedQty);
                     int sarQty = GetTargetSarQty(absRemaining);
 
-                    if (SyncSarToOpenQty)
+                    // Only sync SAR on profit-target partials, NOT while a SAR Straddle order is actively filling
+                    if (SyncSarToOpenQty && !ordName.Contains("Straddle"))
                         EnsureOppositeOrderIsSarFlip(currentlyLong);
 
                     Log(string.Format("PARTIAL FILLED ({0} x{1}) @ {2:F2} | {3} left open | SAR=x{4}",
@@ -471,7 +472,11 @@ namespace NinjaTrader.NinjaScript.Strategies
 
         private bool IsOrderActive(Order o)
         {
-            return o != null && (o.OrderState == OrderState.Working || o.OrderState == OrderState.Accepted || o.OrderState == OrderState.Submitted);
+            return o != null && (
+                o.OrderState == OrderState.Working ||
+                o.OrderState == OrderState.Accepted ||
+                o.OrderState == OrderState.Submitted ||
+                o.OrderState == OrderState.PartFilled);
         }
 
         private void CancelIfWorking(Order o)
