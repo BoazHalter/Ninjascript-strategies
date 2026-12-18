@@ -422,14 +422,14 @@ namespace NinjaTrader.NinjaScript.Strategies
                         OpenNewTrade(time, isBuyFill, price, remainingFlipQty);
                         EnsureOppositeOrderIsSarFlip(isBuyFill);
                     }
-                    else
-                    {
-                        CancelAllWorkingByName("StraddleLong");
-                        CancelAllWorkingByName("StraddleShort");
-                        straddleSubmitted    = false;
-                        waitingForFlatCancel = false;
-                        flatStraddleBars     = 0;
-                    }
+					else if (!ordName.Contains("Straddle"))
+					{
+					    CancelAllWorkingByName("StraddleLong");
+					    CancelAllWorkingByName("StraddleShort");
+					    straddleSubmitted    = false;
+					    waitingForFlatCancel = false;
+					    flatStraddleBars     = 0;
+					}
                 }
             }
         }
