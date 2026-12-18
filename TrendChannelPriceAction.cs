@@ -99,7 +99,6 @@ namespace NinjaTrader.NinjaScript.Strategies
 
         private int GetTargetSarQty(int absOpenQty)
         {
-            // Fixed: strictly absOpenQty + BaseQty so 1 left open -> SAR=4 (flips cleanly to 3)
             return SyncSarToOpenQty ? absOpenQty + BaseQty : SarFlipQty;
         }
 
@@ -193,7 +192,6 @@ namespace NinjaTrader.NinjaScript.Strategies
             }
             else if (distTicks > NearMissThresholdTicks + 2)
             {
-                // Reset once price bounces back away so the next approach counts as a new near-miss
                 inNearMissZone = false;
             }
         }
@@ -378,7 +376,8 @@ namespace NinjaTrader.NinjaScript.Strategies
                         activeTargetOrder.Name, PartialQty, targetPx, ProfitTargetTicks, entryAvgPrice));
                 }
 
-                if (SyncSarToOpenQty)
+                // Only resize opposite SAR once the fill is complete (not mid-PartFilled)
+                if (SyncSarToOpenQty && execution.Order.OrderState == OrderState.Filled)
                     EnsureOppositeOrderIsSarFlip(openTrackedQty > 0);
             }
             else
@@ -578,7 +577,9 @@ namespace NinjaTrader.NinjaScript.Strategies
                 o.OrderState == OrderState.Working ||
                 o.OrderState == OrderState.Accepted ||
                 o.OrderState == OrderState.Submitted ||
-                o.OrderState == OrderState.PartFilled);
+                o.OrderState == OrderState.PartFilled ||
+                o.OrderState == OrderState.ChangePending ||
+                o.OrderState == OrderState.TriggerPending);
         }
 
         private void CancelIfWorking(Order o)
