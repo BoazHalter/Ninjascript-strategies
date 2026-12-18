@@ -80,7 +80,11 @@ namespace NinjaTrader.NinjaScript.Strategies
 
         private void Log(string msg)
         {
-            Print(string.Format("[{0}] {1}", AcctTag, msg));
+            DateTime ts = (State == State.Realtime && CurrentBars != null && CurrentBars.Length > 1 && CurrentBars[1] >= 0)
+                ? Times[1][0]
+                : DateTime.Now;
+        
+            Print(string.Format("[{0:HH:mm:ss.fff}] [{1}] {2}", ts, AcctTag, msg));
         }
 
         protected override void OnStateChange()
