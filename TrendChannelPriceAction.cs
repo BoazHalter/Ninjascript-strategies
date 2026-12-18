@@ -48,6 +48,11 @@ namespace NinjaTrader.NinjaScript.Strategies
         private bool skipNextFlipAfterClose     = false;
         private bool oversizeTrimSent           = false;
 
+        // Daily profit target tracking
+        private DateTime currentTradingDate = DateTime.MinValue;
+        private double   dailyRealizedUsd   = 0;
+        private bool     dailyTargetHit     = false;
+
         // Near-miss partial tracking
         private double minDistToTargetTicks = double.MaxValue;
         private int    nearMissCount        = 0;
@@ -73,6 +78,11 @@ namespace NinjaTrader.NinjaScript.Strategies
         [Display(Name = "Max Initial Stop Ticks (0 = Wick Only)", Order = 2, GroupName = "Settings")]
         public int MaxInitialStopTicks { get; set; }
 
+        [NinjaScriptProperty]
+        [Range(0, 100000)]
+        [Display(Name = "Daily Profit Target USD (0 = Disabled)", Order = 3, GroupName = "Settings")]
+        public double DailyProfitTargetUsd { get; set; }
+
         private string AcctTag
         {
             get { return Account != null ? Account.Name : "NoAcct"; }
@@ -83,7 +93,7 @@ namespace NinjaTrader.NinjaScript.Strategies
             DateTime ts = (State == State.Realtime && CurrentBars != null && CurrentBars.Length > 1 && CurrentBars[1] >= 0)
                 ? Times[1][0]
                 : DateTime.Now;
-        
+
             Print(string.Format("[{0:HH:mm:ss.fff}] [{1}] {2}", ts, AcctTag, msg));
         }
 
@@ -98,6 +108,7 @@ namespace NinjaTrader.NinjaScript.Strategies
                 RealtimeErrorHandling = RealtimeErrorHandling.IgnoreAllErrors;
                 EnableCsvLogging      = true;
                 MaxInitialStopTicks   = 0;
+                DailyProfitTargetUsd  = 0;
             }
             else if (State == State.Configure)
             {
@@ -109,9 +120,10 @@ namespace NinjaTrader.NinjaScript.Strategies
             }
             else if (State == State.Realtime)
             {
-                Log(string.Format("=== REALTIME READY — 1m+5s | Base={0} | FlatReset={1}b | RepeatPartial={2} @ +{3}t (Avg) | NearMiss<={4}t | MaxInitStop={5} | FlipPause={6}L/{7}b | MaxPos={8} | Trail=+{9}t ===",
+                Log(string.Format("=== REALTIME READY — 1m+5s | Base={0} | FlatReset={1}b | RepeatPartial={2} @ +{3}t (Avg) | NearMiss<={4}t | MaxInitStop={5} | DailyPT={6} | FlipPause={7}L/{8}b | MaxPos={9} | Trail=+{10}t ===",
                     BaseQty, FlatStraddleMaxBars, PartialQty, ProfitTargetTicks, NearMissThresholdTicks,
                     MaxInitialStopTicks > 0 ? MaxInitialStopTicks + "t" : "WickOnly",
+                    DailyProfitTargetUsd > 0 ? "$" + DailyProfitTargetUsd.ToString("F0") : "OFF",
                     MaxConsecutiveNoPartialLosses, FlipPauseBars, MaxPositionQty, SarTrailTriggerTicks));
             }
         }
@@ -121,6 +133,29 @@ namespace NinjaTrader.NinjaScript.Strategies
             return SyncSarToOpenQty ? absOpenQty + BaseQty : SarFlipQty;
         }
 
+        private void CheckNewTradingDay(DateTime barTime)
+        {
+            if (currentTradingDate != barTime.Date)
+            {
+                currentTradingDate = barTime.Date;
+                dailyRealizedUsd   = 0;
+                dailyTargetHit     = false;
+                Log(string.Format("NEW TRADING DAY {0:yyyy-MM-dd} -> Daily PnL reset to $0.00", currentTradingDate));
+            }
+        }
+
+        private void CancelAllStrategyOrders()
+        {
+            CancelAllWorkingByName("StraddleLong");
+            CancelAllWorkingByName("StraddleShort");
+            CancelAllWorkingByName("TargetLong");
+            CancelAllWorkingByName("TargetShort");
+            CancelAllWorkingByName("AddOnPB_Long");
+            CancelAllWorkingByName("AddOnPB_Short");
+            CancelAllWorkingByName("AddOnBO_Long");
+            CancelAllWorkingByName("AddOnBO_Short");
+        }
+
         protected override void OnBarUpdate()
         {
             if (State != State.Realtime || CurrentBars[0] < 2)
@@ -128,68 +163,83 @@ namespace NinjaTrader.NinjaScript.Strategies
 
             if (BarsInProgress == 1)
             {
-                ManageTrailingSar();
-                TrackPartialNearMiss();
+                if (!dailyTargetHit)
+                {
+                    ManageTrailingSar();
+                    TrackPartialNearMiss();
+                }
                 return;
             }
 
-            if (BarsInProgress == 0 && Position.MarketPosition == MarketPosition.Flat)
+            if (BarsInProgress == 0)
             {
-                // Chop cooldown: stay flat for FlipPauseBars after consecutive no-partial losing flips
-                if (flipPauseRemainingBars > 0)
+                CheckNewTradingDay(Times[0][0]);
+
+                if (dailyTargetHit)
                 {
-                    if (IsFirstTickOfBar)
-                    {
-                        flipPauseRemainingBars--;
-                        Log(string.Format("FLIP PAUSE COOLDOWN -> {0} bar(s) remaining", flipPauseRemainingBars));
-                    }
+                    if (Position.MarketPosition == MarketPosition.Flat)
+                        CancelAllStrategyOrders();
                     return;
                 }
 
-                if (waitingForFlatCancel)
+                if (Position.MarketPosition == MarketPosition.Flat)
                 {
-                    if (!IsOrderActive(straddleLongOrder) && !IsOrderActive(straddleShortOrder))
+                    // Chop cooldown: stay flat for FlipPauseBars after consecutive no-partial losing flips
+                    if (flipPauseRemainingBars > 0)
                     {
-                        waitingForFlatCancel = false;
-                        straddleSubmitted    = false;
-                        flatStraddleBars     = 0;
-                    }
-                    else
-                    {
+                        if (IsFirstTickOfBar)
+                        {
+                            flipPauseRemainingBars--;
+                            Log(string.Format("FLIP PAUSE COOLDOWN -> {0} bar(s) remaining", flipPauseRemainingBars));
+                        }
                         return;
                     }
-                }
 
-                if (straddleSubmitted && IsFirstTickOfBar)
-                {
-                    flatStraddleBars++;
-                    if (flatStraddleBars >= FlatStraddleMaxBars)
+                    if (waitingForFlatCancel)
                     {
-                        Log(string.Format("FLAT STRADDLE TIMEOUT ({0} bars) -> Cancelling & re-submitting fresh straddle", flatStraddleBars));
+                        if (!IsOrderActive(straddleLongOrder) && !IsOrderActive(straddleShortOrder))
+                        {
+                            waitingForFlatCancel = false;
+                            straddleSubmitted    = false;
+                            flatStraddleBars     = 0;
+                        }
+                        else
+                        {
+                            return;
+                        }
+                    }
+
+                    if (straddleSubmitted && IsFirstTickOfBar)
+                    {
+                        flatStraddleBars++;
+                        if (flatStraddleBars >= FlatStraddleMaxBars)
+                        {
+                            Log(string.Format("FLAT STRADDLE TIMEOUT ({0} bars) -> Cancelling & re-submitting fresh straddle", flatStraddleBars));
+                            CancelAllWorkingByName("StraddleLong");
+                            CancelAllWorkingByName("StraddleShort");
+                            waitingForFlatCancel = true;
+                            return;
+                        }
+                    }
+
+                    if (!straddleSubmitted)
+                    {
+                        longRetryUsed    = false;
+                        shortRetryUsed   = false;
+                        flatStraddleBars = 0;
+
+                        double currentPx = CurrentBars[1] >= 0 ? Closes[1][0] : Closes[0][0];
+                        double longPx    = Instrument.MasterInstrument.RoundToTickSize(Highs[0][1] + TickSize);
+                        double shortPx   = Instrument.MasterInstrument.RoundToTickSize(Lows[0][1] - TickSize);
+
                         CancelAllWorkingByName("StraddleLong");
                         CancelAllWorkingByName("StraddleShort");
-                        waitingForFlatCancel = true;
-                        return;
+
+                        SubmitStraddleLeg(true,  BaseQty, longPx,  currentPx, false);
+                        SubmitStraddleLeg(false, BaseQty, shortPx, currentPx, false);
+
+                        straddleSubmitted = true;
                     }
-                }
-
-                if (!straddleSubmitted)
-                {
-                    longRetryUsed    = false;
-                    shortRetryUsed   = false;
-                    flatStraddleBars = 0;
-
-                    double currentPx = CurrentBars[1] >= 0 ? Closes[1][0] : Closes[0][0];
-                    double longPx    = Instrument.MasterInstrument.RoundToTickSize(Highs[0][1] + TickSize);
-                    double shortPx   = Instrument.MasterInstrument.RoundToTickSize(Lows[0][1] - TickSize);
-
-                    CancelAllWorkingByName("StraddleLong");
-                    CancelAllWorkingByName("StraddleShort");
-
-                    SubmitStraddleLeg(true,  BaseQty, longPx,  currentPx, false);
-                    SubmitStraddleLeg(false, BaseQty, shortPx, currentPx, false);
-
-                    straddleSubmitted = true;
                 }
             }
         }
@@ -241,15 +291,15 @@ namespace NinjaTrader.NinjaScript.Strategies
                 {
                     double limitPx = Instrument.MasterInstrument.RoundToTickSize(targetPx + TickSize);
                     straddleLongOrder = SubmitOrderUnmanaged(0, OrderAction.Buy, OrderType.StopLimit, qty, limitPx, targetPx, "", "StraddleLong");
-                    Log(string.Format("SUBMITTING LONG (StopLimit) @ {0:HH:mm:ss} | x{1} {2:F2}/{3:F2} (Mkt={4:F2})",
-                        Times[0][0], qty, targetPx, limitPx, currentPx));
+                    Log(string.Format("SUBMITTING LONG (StopLimit) | x{0} {1:F2}/{2:F2} (Mkt={3:F2})",
+                        qty, targetPx, limitPx, currentPx));
                 }
                 else
                 {
                     double limitPx = targetPx < currentPx ? targetPx : Instrument.MasterInstrument.RoundToTickSize(currentPx - TickSize);
                     straddleLongOrder = SubmitOrderUnmanaged(0, OrderAction.Buy, OrderType.Limit, qty, limitPx, 0, "", "StraddleLong");
-                    Log(string.Format("SUBMITTING LONG (Limit) @ {0:HH:mm:ss} | x{1} {2:F2} (Mkt={3:F2})",
-                        Times[0][0], qty, limitPx, currentPx));
+                    Log(string.Format("SUBMITTING LONG (Limit) | x{0} {1:F2} (Mkt={2:F2})",
+                        qty, limitPx, currentPx));
                 }
             }
             else
@@ -258,15 +308,15 @@ namespace NinjaTrader.NinjaScript.Strategies
                 {
                     double limitPx = Instrument.MasterInstrument.RoundToTickSize(targetPx - TickSize);
                     straddleShortOrder = SubmitOrderUnmanaged(0, OrderAction.SellShort, OrderType.StopLimit, qty, limitPx, targetPx, "", "StraddleShort");
-                    Log(string.Format("SUBMITTING SHORT (StopLimit) @ {0:HH:mm:ss} | x{1} {2:F2}/{3:F2} (Mkt={4:F2})",
-                        Times[0][0], qty, targetPx, limitPx, currentPx));
+                    Log(string.Format("SUBMITTING SHORT (StopLimit) | x{0} {1:F2}/{2:F2} (Mkt={3:F2})",
+                        qty, targetPx, limitPx, currentPx));
                 }
                 else
                 {
                     double limitPx = targetPx > currentPx ? targetPx : Instrument.MasterInstrument.RoundToTickSize(currentPx + TickSize);
                     straddleShortOrder = SubmitOrderUnmanaged(0, OrderAction.SellShort, OrderType.Limit, qty, limitPx, 0, "", "StraddleShort");
-                    Log(string.Format("SUBMITTING SHORT (Limit) @ {0:HH:mm:ss} | x{1} {2:F2} (Mkt={3:F2})",
-                        Times[0][0], qty, limitPx, currentPx));
+                    Log(string.Format("SUBMITTING SHORT (Limit) | x{0} {1:F2} (Mkt={2:F2})",
+                        qty, limitPx, currentPx));
                 }
             }
         }
@@ -285,8 +335,8 @@ namespace NinjaTrader.NinjaScript.Strategies
             if (!sarTrailActive && openTicks >= SarTrailTriggerTicks)
             {
                 sarTrailActive = true;
-                Log(string.Format("TRAILING SAR ACTIVATED (5s) @ {0:HH:mm:ss} | Trade #{1} {2} | Open={3:F0} ticks",
-                    Times[1][0], tradeCounter, tradeDirection, openTicks));
+                Log(string.Format("TRAILING SAR ACTIVATED (5s) | Trade #{0} {1} | Open={2:F0} ticks",
+                    tradeCounter, tradeDirection, openTicks));
             }
 
             if (!sarTrailActive)
@@ -345,7 +395,7 @@ namespace NinjaTrader.NinjaScript.Strategies
                 Log(string.Format("ORDER UPDATE | {0} | State={1} | Qty={2} | Stop={3:F2} Lim={4:F2} | Err={5} | {6}",
                     order.Name, orderState, quantity, stopPrice, limitPrice, error, nativeError));
 
-            if (orderState == OrderState.Rejected && Position.MarketPosition == MarketPosition.Flat)
+            if (!dailyTargetHit && orderState == OrderState.Rejected && Position.MarketPosition == MarketPosition.Flat)
             {
                 double currentPx = CurrentBars[1] >= 0 ? Closes[1][0] : Closes[0][0];
 
@@ -382,6 +432,9 @@ namespace NinjaTrader.NinjaScript.Strategies
 
             if (openTrackedQty == 0)
             {
+                if (dailyTargetHit)
+                    return;
+
                 waitingForFlatCancel = false;
                 flatStraddleBars     = 0;
                 OpenNewTrade(time, isBuyFill, price, quantity);
@@ -395,7 +448,6 @@ namespace NinjaTrader.NinjaScript.Strategies
                 Log(string.Format("ADD-ON FILLED ({0} x{1}) @ {2:F2} | OpenQty={3} | NewAvg={4:F2}",
                     ordName, quantity, price, Math.Abs(openTrackedQty), entryAvgPrice));
 
-                // Oversize Guard: trim excess immediately if position ever exceeds MaxPositionQty
                 if (Math.Abs(openTrackedQty) > MaxPositionQty && !oversizeTrimSent)
                 {
                     int excessQty = Math.Abs(openTrackedQty) - BaseQty;
@@ -515,11 +567,10 @@ namespace NinjaTrader.NinjaScript.Strategies
                 {
                     CloseCurrentTrade(time, price);
 
-                    if (skipNextFlipAfterClose)
+                    if (dailyTargetHit || skipNextFlipAfterClose)
                     {
                         skipNextFlipAfterClose = false;
-                        CancelAllWorkingByName("StraddleLong");
-                        CancelAllWorkingByName("StraddleShort");
+                        CancelAllStrategyOrders();
                         straddleSubmitted    = false;
                         waitingForFlatCancel = false;
                         flatStraddleBars     = 0;
@@ -622,13 +673,22 @@ namespace NinjaTrader.NinjaScript.Strategies
         private void CloseCurrentTrade(DateTime time, double price)
         {
             double grossUsd = tradeRealizedPts * Instrument.MasterInstrument.PointValue;
+            dailyRealizedUsd += grossUsd;
+
             string missInfo = nearMissCount > 0
                 ? string.Format(" | NearMisses={0} (Closest={1:F1}t)", nearMissCount, minDistToTargetTicks)
                 : "";
-            Log(string.Format("TRADE #{0} {1} CLOSED ({2}) | PnL={3:F2} pts (${4:F2}){5}",
-                tradeCounter, tradeDirection, lastExitOrderName, tradeRealizedPts, grossUsd, missInfo));
+            Log(string.Format("TRADE #{0} {1} CLOSED ({2}) | PnL={3:F2} pts (${4:F2}) | DailyPnL=${5:F2}{6}",
+                tradeCounter, tradeDirection, lastExitOrderName, tradeRealizedPts, grossUsd, dailyRealizedUsd, missInfo));
 
-            // 2-Consecutive-No-Partial-Loss Flip Pause logic
+            if (DailyProfitTargetUsd > 0 && dailyRealizedUsd >= DailyProfitTargetUsd && !dailyTargetHit)
+            {
+                dailyTargetHit = true;
+                Log(string.Format("DAILY PROFIT TARGET REACHED (${0:F2} >= ${1:F2}) -> Stopping new entries for the day",
+                    dailyRealizedUsd, DailyProfitTargetUsd));
+                CancelAllStrategyOrders();
+            }
+
             if (!currentTradeHitPartial && tradeRealizedPts < 0 && lastExitOrderName.Contains("Straddle"))
             {
                 consecutiveNoPartialLosses++;
