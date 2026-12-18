@@ -17,6 +17,7 @@ namespace NinjaTrader.NinjaScript.Strategies
         private const int  PartialQty           = 2;     // Take 2 contracts off at profit target
         private const int  AddOnQty             = 2;     // Re-add 2 contracts after partial fills
         private const int  BreakoutOffsetTicks  = 2;     // BO StopLimit offset beyond current 1m high/low
+        private const int  FlatStraddleMaxBars  = 3;     // Cancel & re-submit initial flat straddle after 3 candles
         private const int  SarFlipQty           = 6;     // Fixed SAR size when SyncSarToOpenQty = false
         private const bool SyncSarToOpenQty     = true;  // true = always flip to clean BaseQty (3)
         private const int  MaxPositionQty       = 6;     // Hard cap on open position size
@@ -29,11 +30,13 @@ namespace NinjaTrader.NinjaScript.Strategies
         private Order activePullbackOrder    = null;
         private Order activeBoOrder          = null;
 
-        private bool   straddleSubmitted = false;
-        private bool   sarTrailActive    = false;
-        private bool   longRetryUsed     = false;
-        private bool   shortRetryUsed    = false;
-        private double entryAvgPrice     = 0;
+        private bool   straddleSubmitted    = false;
+        private bool   waitingForFlatCancel = false;
+        private int    flatStraddleBars     = 0;
+        private bool   sarTrailActive       = false;
+        private bool   longRetryUsed        = false;
+        private bool   shortRetryUsed       = false;
+        private double entryAvgPrice        = 0;
 
         // Telemetry
         private readonly object logLock = new object();
@@ -82,8 +85,8 @@ namespace NinjaTrader.NinjaScript.Strategies
             }
             else if (State == State.Realtime)
             {
-                Log(string.Format("=== REALTIME READY — 1m+5s | Base={0} | RepeatPartial={1} @ +{2}t (Avg) | AddOn={3} (PB+BO+{4}t OCO) | SAR={5} | MaxPos={6} | Trail=+{7}t ===",
-                    BaseQty, PartialQty, ProfitTargetTicks, AddOnQty, BreakoutOffsetTicks,
+                Log(string.Format("=== REALTIME READY — 1m+5s | Base={0} | FlatReset={1}b | RepeatPartial={2} @ +{3}t (Avg) | AddOn={4} (PB+BO+{5}t OCO) | SAR={6} | MaxPos={7} | Trail=+{8}t ===",
+                    BaseQty, FlatStraddleMaxBars, PartialQty, ProfitTargetTicks, AddOnQty, BreakoutOffsetTicks,
                     SyncSarToOpenQty ? "SYNC(open+3)" : "FIXED(" + SarFlipQty + ")",
                     MaxPositionQty, SarTrailTriggerTicks));
             }
@@ -106,23 +109,57 @@ namespace NinjaTrader.NinjaScript.Strategies
                 return;
             }
 
-            // Primary 1-minute series: initial 3L / 3S straddle when flat
-            if (BarsInProgress == 0 && Position.MarketPosition == MarketPosition.Flat && !straddleSubmitted)
+            // Primary 1-minute series: flat straddle timeout & submission
+            if (BarsInProgress == 0 && Position.MarketPosition == MarketPosition.Flat)
             {
-                longRetryUsed  = false;
-                shortRetryUsed = false;
+                // If waiting for old flat straddle legs to finish cancelling, wait until both are inactive
+                if (waitingForFlatCancel)
+                {
+                    if (!IsOrderActive(straddleLongOrder) && !IsOrderActive(straddleShortOrder))
+                    {
+                        waitingForFlatCancel = false;
+                        straddleSubmitted    = false;
+                        flatStraddleBars     = 0;
+                    }
+                    else
+                    {
+                        return;
+                    }
+                }
 
-                double currentPx = CurrentBars[1] >= 0 ? Closes[1][0] : Closes[0][0];
-                double longPx    = Instrument.MasterInstrument.RoundToTickSize(Highs[0][1] + TickSize);
-                double shortPx   = Instrument.MasterInstrument.RoundToTickSize(Lows[0][1] - TickSize);
+                // Count 1-minute bars while flat straddle is working; cancel & reset after FlatStraddleMaxBars (3)
+                if (straddleSubmitted && IsFirstTickOfBar)
+                {
+                    flatStraddleBars++;
+                    if (flatStraddleBars >= FlatStraddleMaxBars)
+                    {
+                        Log(string.Format("FLAT STRADDLE TIMEOUT ({0} bars) -> Cancelling & re-submitting fresh straddle", flatStraddleBars));
+                        CancelAllWorkingByName("StraddleLong");
+                        CancelAllWorkingByName("StraddleShort");
+                        waitingForFlatCancel = true;
+                        return;
+                    }
+                }
 
-                CancelAllWorkingByName("StraddleLong");
-                CancelAllWorkingByName("StraddleShort");
+                // Submit fresh initial 3L / 3S straddle when flat
+                if (!straddleSubmitted)
+                {
+                    longRetryUsed    = false;
+                    shortRetryUsed   = false;
+                    flatStraddleBars = 0;
 
-                SubmitStraddleLeg(true,  BaseQty, longPx,  currentPx, false);
-                SubmitStraddleLeg(false, BaseQty, shortPx, currentPx, false);
+                    double currentPx = CurrentBars[1] >= 0 ? Closes[1][0] : Closes[0][0];
+                    double longPx    = Instrument.MasterInstrument.RoundToTickSize(Highs[0][1] + TickSize);
+                    double shortPx   = Instrument.MasterInstrument.RoundToTickSize(Lows[0][1] - TickSize);
 
-                straddleSubmitted = true;
+                    CancelAllWorkingByName("StraddleLong");
+                    CancelAllWorkingByName("StraddleShort");
+
+                    SubmitStraddleLeg(true,  BaseQty, longPx,  currentPx, false);
+                    SubmitStraddleLeg(false, BaseQty, shortPx, currentPx, false);
+
+                    straddleSubmitted = true;
+                }
             }
         }
 
@@ -259,6 +296,8 @@ namespace NinjaTrader.NinjaScript.Strategies
 
             if (openTrackedQty == 0)
             {
+                waitingForFlatCancel = false;
+                flatStraddleBars     = 0;
                 OpenNewTrade(time, isBuyFill, price, quantity);
                 EnsureOppositeOrderIsSarFlip(isBuyFill);
             }
@@ -387,7 +426,9 @@ namespace NinjaTrader.NinjaScript.Strategies
                     {
                         CancelAllWorkingByName("StraddleLong");
                         CancelAllWorkingByName("StraddleShort");
-                        straddleSubmitted = false;
+                        straddleSubmitted    = false;
+                        waitingForFlatCancel = false;
+                        flatStraddleBars     = 0;
                     }
                 }
             }
