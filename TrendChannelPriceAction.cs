@@ -116,6 +116,9 @@ namespace NinjaTrader.NinjaScript.Strategies
                 double longPx    = Instrument.MasterInstrument.RoundToTickSize(Highs[0][1] + TickSize);
                 double shortPx   = Instrument.MasterInstrument.RoundToTickSize(Lows[0][1] - TickSize);
 
+                CancelAllWorkingByName("StraddleLong");
+                CancelAllWorkingByName("StraddleShort");
+
                 SubmitStraddleLeg(true,  BaseQty, longPx,  currentPx, false);
                 SubmitStraddleLeg(false, BaseQty, shortPx, currentPx, false);
 
@@ -228,6 +231,7 @@ namespace NinjaTrader.NinjaScript.Strategies
                     longRetryUsed = true;
                     double retryPx = Instrument.MasterInstrument.RoundToTickSize(Highs[0][1] + TickSize);
                     Log("RETRYING StraddleLong as Limit after rejection...");
+                    CancelAllWorkingByName("StraddleLong");
                     SubmitStraddleLeg(true, BaseQty, retryPx, currentPx, true);
                 }
                 else if (order.Name == "StraddleShort" && !shortRetryUsed)
@@ -235,6 +239,7 @@ namespace NinjaTrader.NinjaScript.Strategies
                     shortRetryUsed = true;
                     double retryPx = Instrument.MasterInstrument.RoundToTickSize(Lows[0][1] - TickSize);
                     Log("RETRYING StraddleShort as Limit after rejection...");
+                    CancelAllWorkingByName("StraddleShort");
                     SubmitStraddleLeg(false, BaseQty, retryPx, currentPx, true);
                 }
             }
@@ -380,8 +385,8 @@ namespace NinjaTrader.NinjaScript.Strategies
                     }
                     else
                     {
-                        CancelIfWorking(straddleLongOrder);
-                        CancelIfWorking(straddleShortOrder);
+                        CancelAllWorkingByName("StraddleLong");
+                        CancelAllWorkingByName("StraddleShort");
                         straddleSubmitted = false;
                     }
                 }
@@ -399,9 +404,12 @@ namespace NinjaTrader.NinjaScript.Strategies
             entryAvgPrice    = price;
             sarTrailActive   = false;
 
-            CancelIfWorking(activeTargetOrder);
-            CancelIfWorking(activePullbackOrder);
-            CancelIfWorking(activeBoOrder);
+            CancelAllWorkingByName("TargetLong");
+            CancelAllWorkingByName("TargetShort");
+            CancelAllWorkingByName("AddOnPB_Long");
+            CancelAllWorkingByName("AddOnPB_Short");
+            CancelAllWorkingByName("AddOnBO_Long");
+            CancelAllWorkingByName("AddOnBO_Short");
 
             if (ProfitTargetTicks > 0 && PartialQty > 0)
             {
@@ -432,6 +440,7 @@ namespace NinjaTrader.NinjaScript.Strategies
                 }
                 else
                 {
+                    CancelAllWorkingByName("StraddleShort");
                     double shortStop  = Instrument.MasterInstrument.RoundToTickSize(Lows[0][1] - TickSize);
                     double shortLimit = Instrument.MasterInstrument.RoundToTickSize(shortStop - TickSize);
                     straddleShortOrder = SubmitOrderUnmanaged(0, OrderAction.SellShort, OrderType.StopLimit, sarQty, shortLimit, shortStop, "", "StraddleShort");
@@ -448,6 +457,7 @@ namespace NinjaTrader.NinjaScript.Strategies
                 }
                 else
                 {
+                    CancelAllWorkingByName("StraddleLong");
                     double longStop  = Instrument.MasterInstrument.RoundToTickSize(Highs[0][1] + TickSize);
                     double longLimit = Instrument.MasterInstrument.RoundToTickSize(longStop + TickSize);
                     straddleLongOrder = SubmitOrderUnmanaged(0, OrderAction.Buy, OrderType.StopLimit, sarQty, longLimit, longStop, "", "StraddleLong");
@@ -463,11 +473,24 @@ namespace NinjaTrader.NinjaScript.Strategies
                 tradeCounter, tradeDirection, lastExitOrderName, tradeRealizedPts, grossUsd));
 
             WriteCsvRow(time, tradeCounter, tradeDirection, lastExitOrderName, price, tradeRealizedPts, grossUsd);
-            CancelIfWorking(activeTargetOrder);
-            CancelIfWorking(activePullbackOrder);
-            CancelIfWorking(activeBoOrder);
+            CancelAllWorkingByName("TargetLong");
+            CancelAllWorkingByName("TargetShort");
+            CancelAllWorkingByName("AddOnPB_Long");
+            CancelAllWorkingByName("AddOnPB_Short");
+            CancelAllWorkingByName("AddOnBO_Long");
+            CancelAllWorkingByName("AddOnBO_Short");
             entryAvgPrice  = 0;
             sarTrailActive = false;
+        }
+
+        private void CancelAllWorkingByName(string orderName)
+        {
+            if (Account == null) return;
+            foreach (Order o in Account.Orders)
+            {
+                if (o != null && o.Name == orderName && IsOrderActive(o))
+                    CancelOrder(o);
+            }
         }
 
         private bool IsOrderActive(Order o)
