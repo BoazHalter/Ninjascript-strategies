@@ -13,16 +13,17 @@ namespace NinjaTrader.NinjaScript.Strategies
 {
     public class TrendChannelPriceAction : Strategy
     {
-        private const int  BaseQty              = 3;     // Initial entry size per direction
-        private const int  PartialQty           = 2;     // Take 2 contracts off at profit target
-        private const int  AddOnQty             = 2;     // Re-add 2 contracts after partial fills
-        private const int  BreakoutOffsetTicks  = 2;     // BO StopLimit offset beyond current 1m high/low
-        private const int  FlatStraddleMaxBars  = 3;     // Cancel & re-submit initial flat straddle after 3 candles
-        private const int  SarFlipQty           = 6;     // Fixed SAR size when SyncSarToOpenQty = false
-        private const bool SyncSarToOpenQty     = true;  // true = always flip to clean BaseQty (3)
-        private const int  MaxPositionQty       = 6;     // Hard cap on open position size
-        private const int  ProfitTargetTicks    = 21;    // +5.25 pts partial target (off new average entry)
-        private const int  SarTrailTriggerTicks = 25;    // Activate trailing SAR at +25 ticks (+6.25 pts)
+        private const int  BaseQty                = 3;     // Initial entry size per direction
+        private const int  PartialQty             = 2;     // Take 2 contracts off at profit target
+        private const int  AddOnQty               = 2;     // Re-add 2 contracts after partial fills
+        private const int  BreakoutOffsetTicks    = 2;     // BO StopLimit offset beyond current 1m high/low
+        private const int  FlatStraddleMaxBars    = 3;     // Cancel & re-submit initial flat straddle after 3 candles
+        private const int  SarFlipQty             = 6;     // Fixed SAR size when SyncSarToOpenQty = false
+        private const bool SyncSarToOpenQty       = true;  // true = always flip to clean BaseQty (3)
+        private const int  MaxPositionQty         = 6;     // Hard cap on open position size
+        private const int  ProfitTargetTicks      = 21;    // +5.25 pts partial target (off new average entry)
+        private const int  SarTrailTriggerTicks   = 25;    // Activate trailing SAR at +25 ticks (+6.25 pts)
+        private const int  NearMissThresholdTicks = 4;     // Flag near-miss if price comes within 4 ticks of partial PT
 
         private Order straddleLongOrder      = null;
         private Order straddleShortOrder     = null;
@@ -37,6 +38,11 @@ namespace NinjaTrader.NinjaScript.Strategies
         private bool   longRetryUsed        = false;
         private bool   shortRetryUsed       = false;
         private double entryAvgPrice        = 0;
+
+        // Near-miss partial tracking
+        private double minDistToTargetTicks = double.MaxValue;
+        private int    nearMissCount        = 0;
+        private bool   inNearMissZone       = false;
 
         // Telemetry
         private readonly object logLock = new object();
@@ -76,7 +82,6 @@ namespace NinjaTrader.NinjaScript.Strategies
             }
             else if (State == State.Configure)
             {
-                // Secondary 5-second data series for fast order management
                 AddDataSeries(BarsPeriodType.Second, 5);
             }
             else if (State == State.DataLoaded && EnableCsvLogging)
@@ -85,8 +90,8 @@ namespace NinjaTrader.NinjaScript.Strategies
             }
             else if (State == State.Realtime)
             {
-                Log(string.Format("=== REALTIME READY — 1m+5s | Base={0} | FlatReset={1}b | RepeatPartial={2} @ +{3}t (Avg) | AddOn={4} (PB+BO+{5}t OCO) | SAR={6} | MaxPos={7} | Trail=+{8}t ===",
-                    BaseQty, FlatStraddleMaxBars, PartialQty, ProfitTargetTicks, AddOnQty, BreakoutOffsetTicks,
+                Log(string.Format("=== REALTIME READY — 1m+5s | Base={0} | FlatReset={1}b | RepeatPartial={2} @ +{3}t (Avg) | NearMiss<={4}t | AddOn={5} (PB+BO+{6}t OCO) | SAR={7} | MaxPos={8} | Trail=+{9}t ===",
+                    BaseQty, FlatStraddleMaxBars, PartialQty, ProfitTargetTicks, NearMissThresholdTicks, AddOnQty, BreakoutOffsetTicks,
                     SyncSarToOpenQty ? "SYNC(open+3)" : "FIXED(" + SarFlipQty + ")",
                     MaxPositionQty, SarTrailTriggerTicks));
             }
@@ -94,7 +99,8 @@ namespace NinjaTrader.NinjaScript.Strategies
 
         private int GetTargetSarQty(int absOpenQty)
         {
-            return SyncSarToOpenQty ? Math.Max(BaseQty, absOpenQty) + BaseQty : SarFlipQty;
+            // Fixed: strictly absOpenQty + BaseQty so 1 left open -> SAR=4 (flips cleanly to 3)
+            return SyncSarToOpenQty ? absOpenQty + BaseQty : SarFlipQty;
         }
 
         protected override void OnBarUpdate()
@@ -102,17 +108,15 @@ namespace NinjaTrader.NinjaScript.Strategies
             if (State != State.Realtime || CurrentBars[0] < 2)
                 return;
 
-            // Secondary 5-second series: fast order management & trailing SAR
             if (BarsInProgress == 1)
             {
                 ManageTrailingSar();
+                TrackPartialNearMiss();
                 return;
             }
 
-            // Primary 1-minute series: flat straddle timeout & submission
             if (BarsInProgress == 0 && Position.MarketPosition == MarketPosition.Flat)
             {
-                // If waiting for old flat straddle legs to finish cancelling, wait until both are inactive
                 if (waitingForFlatCancel)
                 {
                     if (!IsOrderActive(straddleLongOrder) && !IsOrderActive(straddleShortOrder))
@@ -127,7 +131,6 @@ namespace NinjaTrader.NinjaScript.Strategies
                     }
                 }
 
-                // Count 1-minute bars while flat straddle is working; cancel & reset after FlatStraddleMaxBars (3)
                 if (straddleSubmitted && IsFirstTickOfBar)
                 {
                     flatStraddleBars++;
@@ -141,7 +144,6 @@ namespace NinjaTrader.NinjaScript.Strategies
                     }
                 }
 
-                // Submit fresh initial 3L / 3S straddle when flat
                 if (!straddleSubmitted)
                 {
                     longRetryUsed    = false;
@@ -161,6 +163,46 @@ namespace NinjaTrader.NinjaScript.Strategies
                     straddleSubmitted = true;
                 }
             }
+        }
+
+        private void TrackPartialNearMiss()
+        {
+            if (Position.MarketPosition == MarketPosition.Flat || !IsOrderActive(activeTargetOrder))
+                return;
+
+            double targetPx  = activeTargetOrder.LimitPrice;
+            double currentPx = Closes[1][0];
+            bool   isLong    = Position.MarketPosition == MarketPosition.Long;
+
+            double distTicks = isLong
+                ? (targetPx - currentPx) / TickSize
+                : (currentPx - targetPx) / TickSize;
+
+            if (distTicks < minDistToTargetTicks && distTicks > 0)
+                minDistToTargetTicks = distTicks;
+
+            if (distTicks > 0 && distTicks <= NearMissThresholdTicks)
+            {
+                if (!inNearMissZone)
+                {
+                    inNearMissZone = true;
+                    nearMissCount++;
+                    Log(string.Format("NEAR-MISS PARTIAL #{0} | Trade #{1} {2} | Mkt={3:F2} vs PT={4:F2} ({5:F1} ticks away)",
+                        nearMissCount, tradeCounter, tradeDirection, currentPx, targetPx, distTicks));
+                }
+            }
+            else if (distTicks > NearMissThresholdTicks + 2)
+            {
+                // Reset once price bounces back away so the next approach counts as a new near-miss
+                inNearMissZone = false;
+            }
+        }
+
+        private void ResetNearMissTracking()
+        {
+            minDistToTargetTicks = double.MaxValue;
+            nearMissCount        = 0;
+            inNearMissZone       = false;
         }
 
         private void SubmitStraddleLeg(bool isLong, int qty, double targetPx, double currentPx, bool forceLimit)
@@ -258,7 +300,6 @@ namespace NinjaTrader.NinjaScript.Strategies
                 Log(string.Format("ORDER UPDATE | {0} | State={1} | Qty={2} | Stop={3:F2} Lim={4:F2} | Err={5} | {6}",
                     order.Name, orderState, quantity, stopPrice, limitPrice, error, nativeError));
 
-            // One-time auto-retry as Limit if an initial straddle leg is rejected
             if (orderState == OrderState.Rejected && Position.MarketPosition == MarketPosition.Flat)
             {
                 double currentPx = CurrentBars[1] >= 0 ? Closes[1][0] : Closes[0][0];
@@ -309,13 +350,11 @@ namespace NinjaTrader.NinjaScript.Strategies
                 Log(string.Format("ADD-ON FILLED ({0} x{1}) @ {2:F2} | OpenQty={3} | NewAvg={4:F2}",
                     ordName, quantity, price, Math.Abs(openTrackedQty), entryAvgPrice));
 
-                // OCO: if Pullback fills, cancel BO; if BO fills, cancel Pullback
                 if (ordName.Contains("AddOnPB"))
                     CancelIfWorking(activeBoOrder);
                 else if (ordName.Contains("AddOnBO"))
                     CancelIfWorking(activePullbackOrder);
 
-                // If initial entry filled in pieces (e.g. x1 then x2), resize partial target up to PartialQty (2)
                 if (IsOrderActive(activeTargetOrder) && activeTargetOrder.Quantity < PartialQty && Math.Abs(openTrackedQty) >= PartialQty)
                 {
                     ChangeOrder(activeTargetOrder, PartialQty, activeTargetOrder.LimitPrice, 0);
@@ -323,7 +362,6 @@ namespace NinjaTrader.NinjaScript.Strategies
                         activeTargetOrder.Name, PartialQty, activeTargetOrder.LimitPrice));
                 }
 
-                // If this was an Add-On fill (PB or BO), re-arm a fresh partial target off the NEW average entry price
                 if (ordName.Contains("AddOn") && ProfitTargetTicks > 0 && PartialQty > 0
                     && !IsOrderActive(activeTargetOrder) && Math.Abs(openTrackedQty) >= PartialQty)
                 {
@@ -332,6 +370,7 @@ namespace NinjaTrader.NinjaScript.Strategies
                     double targetPx = Instrument.MasterInstrument.RoundToTickSize(
                         isLong ? entryAvgPrice + (ProfitTargetTicks * TickSize) : entryAvgPrice - (ProfitTargetTicks * TickSize));
 
+                    ResetNearMissTracking();
                     activeTargetOrder = SubmitOrderUnmanaged(0, exitAction, OrderType.Limit, PartialQty, targetPx, 0, "",
                         isLong ? "TargetLong" : "TargetShort");
 
@@ -361,21 +400,18 @@ namespace NinjaTrader.NinjaScript.Strategies
                     int absRemaining = Math.Abs(openTrackedQty);
                     int sarQty = GetTargetSarQty(absRemaining);
 
-                    // Only sync SAR on profit-target partials, NOT while a SAR Straddle order is actively filling
                     if (SyncSarToOpenQty && !ordName.Contains("Straddle"))
                         EnsureOppositeOrderIsSarFlip(currentlyLong);
 
                     Log(string.Format("PARTIAL FILLED ({0} x{1}) @ {2:F2} | {3} left open | SAR=x{4}",
                         ordName, quantity, price, absRemaining, sarQty));
 
-                    // After Target partial fills, arm BOTH Pullback (Limit) AND Breakout (StopLimit) add-ons with OCO
                     if (ordName.Contains("Target") && absRemaining + AddOnQty <= MaxPositionQty)
                     {
                         double currentPx = price;
 
                         if (currentlyLong)
                         {
-                            // 1) Pullback Limit behind fill price off prior 1m wick
                             double pbPrice = Instrument.MasterInstrument.RoundToTickSize(Highs[0][1] + TickSize);
                             if (!IsOrderActive(activePullbackOrder) && pbPrice < currentPx - TickSize)
                             {
@@ -383,7 +419,6 @@ namespace NinjaTrader.NinjaScript.Strategies
                                 Log(string.Format("ADD-ON PB ARMED (Limit) -> AddOnPB_Long x{0} @ {1:F2} (Fill={2:F2})", AddOnQty, pbPrice, currentPx));
                             }
 
-                            // 2) Breakout StopLimit 2 ticks above current 1m bar high
                             double boStop  = Instrument.MasterInstrument.RoundToTickSize(Highs[0][0] + (BreakoutOffsetTicks * TickSize));
                             double boLimit = Instrument.MasterInstrument.RoundToTickSize(boStop + TickSize);
                             if (!IsOrderActive(activeBoOrder) && boStop > currentPx + TickSize)
@@ -394,7 +429,6 @@ namespace NinjaTrader.NinjaScript.Strategies
                         }
                         else
                         {
-                            // 1) Pullback Limit behind fill price off prior 1m wick
                             double pbPrice = Instrument.MasterInstrument.RoundToTickSize(Lows[0][1] - TickSize);
                             if (!IsOrderActive(activePullbackOrder) && pbPrice > currentPx + TickSize)
                             {
@@ -402,7 +436,6 @@ namespace NinjaTrader.NinjaScript.Strategies
                                 Log(string.Format("ADD-ON PB ARMED (Limit) -> AddOnPB_Short x{0} @ {1:F2} (Fill={2:F2})", AddOnQty, pbPrice, currentPx));
                             }
 
-                            // 2) Breakout StopLimit 2 ticks below current 1m bar low
                             double boStop  = Instrument.MasterInstrument.RoundToTickSize(Lows[0][0] - (BreakoutOffsetTicks * TickSize));
                             double boLimit = Instrument.MasterInstrument.RoundToTickSize(boStop - TickSize);
                             if (!IsOrderActive(activeBoOrder) && boStop < currentPx - TickSize)
@@ -422,14 +455,14 @@ namespace NinjaTrader.NinjaScript.Strategies
                         OpenNewTrade(time, isBuyFill, price, remainingFlipQty);
                         EnsureOppositeOrderIsSarFlip(isBuyFill);
                     }
-					else if (!ordName.Contains("Straddle"))
-					{
-					    CancelAllWorkingByName("StraddleLong");
-					    CancelAllWorkingByName("StraddleShort");
-					    straddleSubmitted    = false;
-					    waitingForFlatCancel = false;
-					    flatStraddleBars     = 0;
-					}
+                    else if (!ordName.Contains("Straddle"))
+                    {
+                        CancelAllWorkingByName("StraddleLong");
+                        CancelAllWorkingByName("StraddleShort");
+                        straddleSubmitted    = false;
+                        waitingForFlatCancel = false;
+                        flatStraddleBars     = 0;
+                    }
                 }
             }
         }
@@ -444,6 +477,7 @@ namespace NinjaTrader.NinjaScript.Strategies
             openTrackedQty   = isLong ? qty : -qty;
             entryAvgPrice    = price;
             sarTrailActive   = false;
+            ResetNearMissTracking();
 
             CancelAllWorkingByName("TargetLong");
             CancelAllWorkingByName("TargetShort");
@@ -510,8 +544,11 @@ namespace NinjaTrader.NinjaScript.Strategies
         private void CloseCurrentTrade(DateTime time, double price)
         {
             double grossUsd = tradeRealizedPts * Instrument.MasterInstrument.PointValue;
-            Log(string.Format("TRADE #{0} {1} CLOSED ({2}) | PnL={3:F2} pts (${4:F2})",
-                tradeCounter, tradeDirection, lastExitOrderName, tradeRealizedPts, grossUsd));
+            string missInfo = nearMissCount > 0
+                ? string.Format(" | NearMisses={0} (Closest={1:F1}t)", nearMissCount, minDistToTargetTicks)
+                : "";
+            Log(string.Format("TRADE #{0} {1} CLOSED ({2}) | PnL={3:F2} pts (${4:F2}){5}",
+                tradeCounter, tradeDirection, lastExitOrderName, tradeRealizedPts, grossUsd, missInfo));
 
             WriteCsvRow(time, tradeCounter, tradeDirection, lastExitOrderName, price, tradeRealizedPts, grossUsd);
             CancelAllWorkingByName("TargetLong");
@@ -522,6 +559,7 @@ namespace NinjaTrader.NinjaScript.Strategies
             CancelAllWorkingByName("AddOnBO_Short");
             entryAvgPrice  = 0;
             sarTrailActive = false;
+            ResetNearMissTracking();
         }
 
         private void CancelAllWorkingByName(string orderName)
