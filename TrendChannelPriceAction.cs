@@ -52,6 +52,7 @@ namespace NinjaTrader.NinjaScript.Strategies
         private DateTime currentTradingDate = DateTime.MinValue;
         private double   dailyRealizedUsd   = 0;
         private bool     dailyTargetHit     = false;
+        private bool     dailyFlattenSent   = false;
 
         // Near-miss partial tracking
         private double minDistToTargetTicks = double.MaxValue;
@@ -108,7 +109,7 @@ namespace NinjaTrader.NinjaScript.Strategies
                 RealtimeErrorHandling = RealtimeErrorHandling.IgnoreAllErrors;
                 EnableCsvLogging      = true;
                 MaxInitialStopTicks   = 0;
-                DailyProfitTargetUsd  = 0;
+                DailyProfitTargetUsd  = 250;
             }
             else if (State == State.Configure)
             {
@@ -128,9 +129,33 @@ namespace NinjaTrader.NinjaScript.Strategies
             }
         }
 
+        private int GetActualAbsPositionQty()
+        {
+            return Position != null && Position.MarketPosition != MarketPosition.Flat
+                ? Math.Abs(Position.Quantity)
+                : 0;
+        }
+
         private int GetTargetSarQty(int absOpenQty)
         {
             return SyncSarToOpenQty ? absOpenQty + BaseQty : SarFlipQty;
+        }
+
+        private int GetTargetSarQty()
+        {
+            int actualQty = GetActualAbsPositionQty();
+            return GetTargetSarQty(actualQty > 0 ? actualQty : Math.Abs(openTrackedQty));
+        }
+
+        private Order FindActiveOrderByName(string orderName)
+        {
+            if (Account == null) return null;
+            foreach (Order o in Account.Orders)
+            {
+                if (o != null && o.Name == orderName && IsOrderActive(o))
+                    return o;
+            }
+            return null;
         }
 
         private void CheckNewTradingDay(DateTime barTime)
@@ -140,7 +165,47 @@ namespace NinjaTrader.NinjaScript.Strategies
                 currentTradingDate = barTime.Date;
                 dailyRealizedUsd   = 0;
                 dailyTargetHit     = false;
+                dailyFlattenSent   = false;
                 Log(string.Format("NEW TRADING DAY {0:yyyy-MM-dd} -> Daily PnL reset to $0.00", currentTradingDate));
+            }
+        }
+
+        private void CheckDailyProfitTarget()
+        {
+            if (DailyProfitTargetUsd <= 0 || dailyTargetHit)
+                return;
+
+            double pointValue    = Instrument.MasterInstrument.PointValue;
+            double openRealUsd   = tradeRealizedPts * pointValue;
+            double unrealizedUsd = 0;
+
+            if (openTrackedQty != 0 && entryAvgPrice > 0)
+            {
+                double currentPx = CurrentBars[1] >= 0 ? Closes[1][0] : Closes[0][0];
+                double openPts   = openTrackedQty > 0
+                    ? (currentPx - entryAvgPrice) * Math.Abs(openTrackedQty)
+                    : (entryAvgPrice - currentPx) * Math.Abs(openTrackedQty);
+                unrealizedUsd = openPts * pointValue;
+            }
+
+            double totalDailyUsd = dailyRealizedUsd + openRealUsd + unrealizedUsd;
+
+            if (totalDailyUsd >= DailyProfitTargetUsd)
+            {
+                dailyTargetHit = true;
+                Log(string.Format("DAILY PROFIT TARGET REACHED (Total=${0:F2} [Realized=${1:F2} + OpenReal=${2:F2} + Unreal=${3:F2}] >= ${4:F2}) -> Cancelling & flattening all positions",
+                    totalDailyUsd, dailyRealizedUsd, openRealUsd, unrealizedUsd, DailyProfitTargetUsd));
+
+                CancelAllStrategyOrders();
+
+                int actualQty = GetActualAbsPositionQty();
+                if (actualQty > 0 && !dailyFlattenSent)
+                {
+                    dailyFlattenSent = true;
+                    OrderAction closeAction = Position.MarketPosition == MarketPosition.Long ? OrderAction.Sell : OrderAction.BuyToCover;
+                    SubmitOrderUnmanaged(0, closeAction, OrderType.Market, actualQty, 0, 0, "", "DailyPT_Flatten");
+                    Log(string.Format("FLATTENING OPEN POSITION -> {0} x{1} (Market)", closeAction, actualQty));
+                }
             }
         }
 
@@ -163,6 +228,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 
             if (BarsInProgress == 1)
             {
+                CheckDailyProfitTarget();
                 if (!dailyTargetHit)
                 {
                     ManageTrailingSar();
@@ -174,6 +240,7 @@ namespace NinjaTrader.NinjaScript.Strategies
             if (BarsInProgress == 0)
             {
                 CheckNewTradingDay(Times[0][0]);
+                CheckDailyProfitTarget();
 
                 if (dailyTargetHit)
                 {
@@ -326,8 +393,12 @@ namespace NinjaTrader.NinjaScript.Strategies
             if (Position.MarketPosition == MarketPosition.Flat || entryAvgPrice <= 0)
                 return;
 
-            double currentPx = Closes[1][0];
             bool isLong = Position.MarketPosition == MarketPosition.Long;
+
+            if (SyncSarToOpenQty && !dailyTargetHit)
+                EnsureOppositeOrderIsSarFlip(isLong);
+
+            double currentPx = Closes[1][0];
             double openTicks = isLong
                 ? (currentPx - entryAvgPrice) / TickSize
                 : (entryAvgPrice - currentPx) / TickSize;
@@ -342,30 +413,40 @@ namespace NinjaTrader.NinjaScript.Strategies
             if (!sarTrailActive)
                 return;
 
-            int sarQty = GetTargetSarQty(Math.Abs(openTrackedQty));
+            int sarQty = GetTargetSarQty();
 
-            if (isLong && IsOrderActive(straddleShortOrder))
+            if (isLong)
             {
-                double candidateStop  = Instrument.MasterInstrument.RoundToTickSize(Lows[0][1] - TickSize);
-                double candidateLimit = Instrument.MasterInstrument.RoundToTickSize(candidateStop - TickSize);
-
-                if (candidateStop > straddleShortOrder.StopPrice + (TickSize * 0.5) && candidateStop < currentPx - TickSize)
+                Order shortOrd = FindActiveOrderByName("StraddleShort");
+                if (shortOrd != null)
                 {
-                    ChangeOrder(straddleShortOrder, sarQty, candidateLimit, candidateStop);
-                    Log(string.Format("SAR TRAIL UP (5s) -> StraddleShort x{0} @ {1:F2}/{2:F2} (1m Low[1]={3:F2})",
-                        sarQty, candidateStop, candidateLimit, Lows[0][1]));
+                    double candidateStop  = Instrument.MasterInstrument.RoundToTickSize(Lows[0][1] - TickSize);
+                    double candidateLimit = Instrument.MasterInstrument.RoundToTickSize(candidateStop - TickSize);
+
+                    if (candidateStop > shortOrd.StopPrice + (TickSize * 0.5) && candidateStop < currentPx - TickSize)
+                    {
+                        ChangeOrder(shortOrd, sarQty, candidateLimit, candidateStop);
+                        straddleShortOrder = shortOrd;
+                        Log(string.Format("SAR TRAIL UP (5s) -> StraddleShort x{0} @ {1:F2}/{2:F2} (1m Low[1]={3:F2})",
+                            sarQty, candidateStop, candidateLimit, Lows[0][1]));
+                    }
                 }
             }
-            else if (!isLong && IsOrderActive(straddleLongOrder))
+            else
             {
-                double candidateStop  = Instrument.MasterInstrument.RoundToTickSize(Highs[0][1] + TickSize);
-                double candidateLimit = Instrument.MasterInstrument.RoundToTickSize(candidateStop + TickSize);
-
-                if (candidateStop < straddleLongOrder.StopPrice - (TickSize * 0.5) && candidateStop > currentPx + TickSize)
+                Order longOrd = FindActiveOrderByName("StraddleLong");
+                if (longOrd != null)
                 {
-                    ChangeOrder(straddleLongOrder, sarQty, candidateLimit, candidateStop);
-                    Log(string.Format("SAR TRAIL DOWN (5s) -> StraddleLong x{0} @ {1:F2}/{2:F2} (1m High[1]={3:F2})",
-                        sarQty, candidateStop, candidateLimit, Highs[0][1]));
+                    double candidateStop  = Instrument.MasterInstrument.RoundToTickSize(Highs[0][1] + TickSize);
+                    double candidateLimit = Instrument.MasterInstrument.RoundToTickSize(candidateStop + TickSize);
+
+                    if (candidateStop < longOrd.StopPrice - (TickSize * 0.5) && candidateStop > currentPx + TickSize)
+                    {
+                        ChangeOrder(longOrd, sarQty, candidateLimit, candidateStop);
+                        straddleLongOrder = longOrd;
+                        Log(string.Format("SAR TRAIL DOWN (5s) -> StraddleLong x{0} @ {1:F2}/{2:F2} (1m High[1]={3:F2})",
+                            sarQty, candidateStop, candidateLimit, Highs[0][1]));
+                    }
                 }
             }
         }
@@ -473,7 +554,7 @@ namespace NinjaTrader.NinjaScript.Strategies
                         activeTargetOrder.Name, PartialQty, activeTargetOrder.LimitPrice));
                 }
 
-                if (ordName.Contains("AddOn") && ProfitTargetTicks > 0 && PartialQty > 0
+                if (!dailyTargetHit && ordName.Contains("AddOn") && ProfitTargetTicks > 0 && PartialQty > 0
                     && !IsOrderActive(activeTargetOrder) && Math.Abs(openTrackedQty) >= PartialQty)
                 {
                     bool isLong = openTrackedQty > 0;
@@ -489,7 +570,7 @@ namespace NinjaTrader.NinjaScript.Strategies
                         activeTargetOrder.Name, PartialQty, targetPx, ProfitTargetTicks, entryAvgPrice));
                 }
 
-                if (SyncSarToOpenQty && execution.Order.OrderState == OrderState.Filled)
+                if (SyncSarToOpenQty && !dailyTargetHit && execution.Order.OrderState == OrderState.Filled)
                     EnsureOppositeOrderIsSarFlip(openTrackedQty > 0);
             }
             else
@@ -517,13 +598,19 @@ namespace NinjaTrader.NinjaScript.Strategies
                     if (absRemaining <= MaxPositionQty)
                         oversizeTrimSent = false;
 
-                    if (SyncSarToOpenQty && !ordName.Contains("Straddle") && !ordName.Contains("OversizeTrim"))
+                    if (SyncSarToOpenQty && !dailyTargetHit &&
+                        !ordName.Contains("Straddle") &&
+                        !ordName.Contains("OversizeTrim") &&
+                        !ordName.Contains("DailyPT_Flatten") &&
+                        !ordName.Contains("Cooldown_Flatten"))
+                    {
                         EnsureOppositeOrderIsSarFlip(currentlyLong);
+                    }
 
                     Log(string.Format("PARTIAL FILLED ({0} x{1}) @ {2:F2} | {3} left open | SAR=x{4}",
                         ordName, quantity, price, absRemaining, sarQty));
 
-                    if (ordName.Contains("Target") && absRemaining + AddOnQty <= MaxPositionQty)
+                    if (!dailyTargetHit && ordName.Contains("Target") && absRemaining + AddOnQty <= MaxPositionQty)
                     {
                         double currentPx = price;
 
@@ -571,6 +658,15 @@ namespace NinjaTrader.NinjaScript.Strategies
                     {
                         skipNextFlipAfterClose = false;
                         CancelAllStrategyOrders();
+
+                        if (remainingFlipQty > 0)
+                        {
+                            OrderAction flattenAction = isBuyFill ? OrderAction.Sell : OrderAction.BuyToCover;
+                            SubmitOrderUnmanaged(0, flattenAction, OrderType.Market, remainingFlipQty, 0, 0, "", "Cooldown_Flatten");
+                            Log(string.Format("COOLDOWN/DAILY-PT FLATTEN -> Closing {0} remaining flip contracts via {1} Market",
+                                remainingFlipQty, flattenAction));
+                        }
+
                         straddleSubmitted    = false;
                         waitingForFlatCancel = false;
                         flatStraddleBars     = 0;
@@ -630,43 +726,43 @@ namespace NinjaTrader.NinjaScript.Strategies
 
         private void EnsureOppositeOrderIsSarFlip(bool currentlyLong)
         {
-            int sarQty = GetTargetSarQty(Math.Abs(openTrackedQty));
+            int actualQty = GetActualAbsPositionQty();
+            int refQty = actualQty > 0 ? actualQty : Math.Abs(openTrackedQty);
+            if (refQty == 0) return;
 
-            if (currentlyLong)
+            int sarQty = GetTargetSarQty(refQty);
+            string targetName = currentlyLong ? "StraddleShort" : "StraddleLong";
+            Order existing = FindActiveOrderByName(targetName);
+
+            if (existing != null)
             {
-                if (IsOrderActive(straddleShortOrder))
+                if (existing.Quantity != sarQty)
                 {
-                    ChangeOrder(straddleShortOrder, sarQty, straddleShortOrder.LimitPrice, straddleShortOrder.StopPrice);
-                    Log(string.Format("SAR ARMED -> StraddleShort x{0} @ {1:F2}/{2:F2}",
-                        sarQty, straddleShortOrder.StopPrice, straddleShortOrder.LimitPrice));
+                    ChangeOrder(existing, sarQty, existing.LimitPrice, existing.StopPrice);
+                    Log(string.Format("SAR SYNCED -> {0} x{1} (ActualPos={2}) @ {3:F2}/{4:F2}",
+                        targetName, sarQty, refQty, existing.StopPrice, existing.LimitPrice));
                 }
-                else
-                {
-                    CancelAllWorkingByName("StraddleShort");
-                    double rawStop    = Instrument.MasterInstrument.RoundToTickSize(Lows[0][1] - TickSize);
-                    double shortStop  = ApplyMaxInitialStop(true, rawStop);
-                    double shortLimit = Instrument.MasterInstrument.RoundToTickSize(shortStop - TickSize);
-                    straddleShortOrder = SubmitOrderUnmanaged(0, OrderAction.SellShort, OrderType.StopLimit, sarQty, shortLimit, shortStop, "", "StraddleShort");
-                    Log(string.Format("SAR RE-SUBMITTED -> StraddleShort x{0} @ {1:F2}/{2:F2}", sarQty, shortStop, shortLimit));
-                }
+
+                if (currentlyLong) straddleShortOrder = existing;
+                else               straddleLongOrder  = existing;
             }
             else
             {
-                if (IsOrderActive(straddleLongOrder))
-                {
-                    ChangeOrder(straddleLongOrder, sarQty, straddleLongOrder.LimitPrice, straddleLongOrder.StopPrice);
-                    Log(string.Format("SAR ARMED -> StraddleLong x{0} @ {1:F2}/{2:F2}",
-                        sarQty, straddleLongOrder.StopPrice, straddleLongOrder.LimitPrice));
-                }
-                else
-                {
-                    CancelAllWorkingByName("StraddleLong");
-                    double rawStop   = Instrument.MasterInstrument.RoundToTickSize(Highs[0][1] + TickSize);
-                    double longStop  = ApplyMaxInitialStop(false, rawStop);
-                    double longLimit = Instrument.MasterInstrument.RoundToTickSize(longStop + TickSize);
-                    straddleLongOrder = SubmitOrderUnmanaged(0, OrderAction.Buy, OrderType.StopLimit, sarQty, longLimit, longStop, "", "StraddleLong");
-                    Log(string.Format("SAR RE-SUBMITTED -> StraddleLong x{0} @ {1:F2}/{2:F2}", sarQty, longStop, longLimit));
-                }
+                double rawStop = currentlyLong
+                    ? Instrument.MasterInstrument.RoundToTickSize(Lows[0][1] - TickSize)
+                    : Instrument.MasterInstrument.RoundToTickSize(Highs[0][1] + TickSize);
+                double stopPx  = ApplyMaxInitialStop(currentlyLong, rawStop);
+                double limitPx = Instrument.MasterInstrument.RoundToTickSize(
+                    currentlyLong ? stopPx - TickSize : stopPx + TickSize);
+
+                OrderAction action = currentlyLong ? OrderAction.SellShort : OrderAction.Buy;
+                Order newOrder = SubmitOrderUnmanaged(0, action, OrderType.StopLimit, sarQty, limitPx, stopPx, "", targetName);
+
+                if (currentlyLong) straddleShortOrder = newOrder;
+                else               straddleLongOrder  = newOrder;
+
+                Log(string.Format("SAR RE-SUBMITTED -> {0} x{1} (ActualPos={2}) @ {3:F2}/{4:F2}",
+                    targetName, sarQty, refQty, stopPx, limitPx));
             }
         }
 
