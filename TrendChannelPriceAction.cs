@@ -39,6 +39,8 @@ namespace NinjaTrader.NinjaScript.Strategies
         private bool   sarTrailActive        = false;
         private bool   longRetryUsed         = false;
         private bool   shortRetryUsed        = false;
+        private bool   sarRetryUsed          = false;
+        private bool   targetRetryUsed       = false;
         private double entryAvgPrice         = 0;
 
         // Chop cooldown & partial tracking
@@ -476,10 +478,14 @@ namespace NinjaTrader.NinjaScript.Strategies
                 Log(string.Format("ORDER UPDATE | {0} | State={1} | Qty={2} | Stop={3:F2} Lim={4:F2} | Err={5} | {6}",
                     order.Name, orderState, quantity, stopPrice, limitPrice, error, nativeError));
 
-            if (!dailyTargetHit && orderState == OrderState.Rejected && Position.MarketPosition == MarketPosition.Flat)
-            {
-                double currentPx = CurrentBars[1] >= 0 ? Closes[1][0] : Closes[0][0];
+            if (dailyTargetHit || orderState != OrderState.Rejected)
+                return;
 
+            double currentPx = CurrentBars[1] >= 0 ? Closes[1][0] : Closes[0][0];
+
+            // 1. Flat initial straddle rejections -> retry once as Limit
+            if (Position.MarketPosition == MarketPosition.Flat)
+            {
                 if (order.Name == "StraddleLong" && !longRetryUsed)
                 {
                     longRetryUsed = true;
@@ -495,6 +501,65 @@ namespace NinjaTrader.NinjaScript.Strategies
                     Log("RETRYING StraddleShort as Limit after rejection...");
                     CancelAllWorkingByName("StraddleShort");
                     SubmitStraddleLeg(false, BaseQty, retryPx, currentPx, true);
+                }
+                return;
+            }
+
+            // 2. In-position SAR flip rejections -> retry once at a valid StopLimit or Market fallback
+            bool isLong = Position.MarketPosition == MarketPosition.Long;
+            int actualQty = GetActualAbsPositionQty();
+            int sarQty = GetTargetSarQty(actualQty > 0 ? actualQty : Math.Abs(openTrackedQty));
+
+            if ((order.Name == "StraddleShort" && isLong) || (order.Name == "StraddleLong" && !isLong))
+            {
+                if (!sarRetryUsed && actualQty > 0)
+                {
+                    sarRetryUsed = true;
+                    CancelAllWorkingByName(order.Name);
+
+                    bool pastStop = isLong ? currentPx <= stopPrice : currentPx >= stopPrice;
+                    if (pastStop)
+                    {
+                        OrderAction flipAction = isLong ? OrderAction.SellShort : OrderAction.Buy;
+                        Order retryOrd = SubmitOrderUnmanaged(0, flipAction, OrderType.Market, sarQty, 0, 0, "", order.Name);
+                        if (isLong) straddleShortOrder = retryOrd;
+                        else        straddleLongOrder  = retryOrd;
+                        Log(string.Format("SAR REJECTED (past stop) -> Retrying {0} x{1} as MARKET (Mkt={2:F2}, RejStop={3:F2})",
+                            order.Name, sarQty, currentPx, stopPrice));
+                    }
+                    else
+                    {
+                        double safeStop = isLong
+                            ? Instrument.MasterInstrument.RoundToTickSize(Math.Min(stopPrice, currentPx - TickSize))
+                            : Instrument.MasterInstrument.RoundToTickSize(Math.Max(stopPrice, currentPx + TickSize));
+                        double safeLim = Instrument.MasterInstrument.RoundToTickSize(
+                            isLong ? safeStop - TickSize : safeStop + TickSize);
+                        OrderAction flipAction = isLong ? OrderAction.SellShort : OrderAction.Buy;
+                        Order retryOrd = SubmitOrderUnmanaged(0, flipAction, OrderType.StopLimit, sarQty, safeLim, safeStop, "", order.Name);
+                        if (isLong) straddleShortOrder = retryOrd;
+                        else        straddleLongOrder  = retryOrd;
+                        Log(string.Format("SAR REJECTED -> Retrying {0} x{1} as StopLimit @ {2:F2}/{3:F2} (Mkt={4:F2})",
+                            order.Name, sarQty, safeStop, safeLim, currentPx));
+                    }
+                }
+                return;
+            }
+
+            // 3. Partial Target rejections -> retry once at current market +/- 1 tick
+            if ((order.Name == "TargetLong" && isLong) || (order.Name == "TargetShort" && !isLong))
+            {
+                if (!targetRetryUsed && actualQty > 0)
+                {
+                    targetRetryUsed = true;
+                    int targetQty = Math.Min(PartialQty, actualQty);
+                    OrderAction exitAction = isLong ? OrderAction.Sell : OrderAction.BuyToCover;
+                    double retryLim = Instrument.MasterInstrument.RoundToTickSize(
+                        isLong ? currentPx + TickSize : currentPx - TickSize);
+
+                    CancelAllWorkingByName(order.Name);
+                    activeTargetOrder = SubmitOrderUnmanaged(0, exitAction, OrderType.Limit, targetQty, retryLim, 0, "", order.Name);
+                    Log(string.Format("TARGET REJECTED -> Retrying {0} x{1} as Limit @ {2:F2} (Mkt={3:F2})",
+                        order.Name, targetQty, retryLim, currentPx));
                 }
             }
         }
@@ -698,6 +763,8 @@ namespace NinjaTrader.NinjaScript.Strategies
             openTrackedQty         = isLong ? qty : -qty;
             entryAvgPrice          = price;
             sarTrailActive         = false;
+            sarRetryUsed           = false;
+            targetRetryUsed        = false;
             currentTradeHitPartial = false;
             oversizeTrimSent       = false;
             ResetNearMissTracking();
