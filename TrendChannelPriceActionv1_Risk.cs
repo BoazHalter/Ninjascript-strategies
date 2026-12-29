@@ -8,6 +8,8 @@ namespace NinjaTrader.NinjaScript.Strategies
 {
     public partial class TrendChannelPriceActionv1 : Strategy
     {
+        private DateTime lastBracketRepairTime = DateTime.MinValue;
+
         private void CheckNewTradingDay(DateTime barTime)
         {
             if (currentTradingDate != barTime.Date)
@@ -55,6 +57,60 @@ namespace NinjaTrader.NinjaScript.Strategies
                     OrderAction closeAction = Position.MarketPosition == MarketPosition.Long ? OrderAction.Sell : OrderAction.BuyToCover;
                     SubmitOrderUnmanaged(0, closeAction, OrderType.Market, actualQty, 0, 0, "", "DailyPT_Flatten");
                     Log(string.Format("FLATTENING OPEN POSITION -> {0} x{1} (Market)", closeAction, actualQty));
+                }
+            }
+        }
+
+        private void VerifyOpenPositionBrackets()
+        {
+            if (Position == null || Position.MarketPosition == MarketPosition.Flat)
+                return;
+
+            // Prevent spamming repairs while orders are still transitioning
+            if ((DateTime.Now - lastBracketRepairTime).TotalMilliseconds < 1000)
+                return;
+
+            bool isLong = Position.MarketPosition == MarketPosition.Long;
+            int actualQty = GetActualAbsPositionQty();
+            if (actualQty == 0)
+                return;
+
+            // Recover average price if lost (e.g., strategy restart / reconnect)
+            if (entryAvgPrice <= 0 && Position.AveragePrice > 0)
+            {
+                entryAvgPrice    = Position.AveragePrice;
+                openTrackedQty   = isLong ? actualQty : -actualQty;
+                openWeightedCost = entryAvgPrice * actualQty;
+                Log(string.Format("BRACKET WATCHDOG -> Recovered EntryAvg={0:F2} for {1} x{2}",
+                    entryAvgPrice, isLong ? "Long" : "Short", actualQty));
+            }
+
+            // 1. Check SAR / Stop bracket
+            string sarName = isLong ? "StraddleShort" : "StraddleLong";
+            if (FindActiveOrderByName(sarName) == null)
+            {
+                lastBracketRepairTime = DateTime.Now;
+                Log(string.Format("BRACKET WATCHDOG -> Missing {0} for open {1} x{2}, rebuilding SAR...",
+                    sarName, isLong ? "Long" : "Short", actualQty));
+                EnsureOppositeOrderIsSarFlip(isLong);
+            }
+
+            // 2. Check Partial Target bracket
+            if (ProfitTargetTicks > 0 && PartialQty > 0 && entryAvgPrice > 0 && actualQty >= PartialQty)
+            {
+                string targetName = isLong ? "TargetLong" : "TargetShort";
+                if (FindActiveOrderByName(targetName) == null)
+                {
+                    lastBracketRepairTime = DateTime.Now;
+                    int targetQty = Math.Min(PartialQty, actualQty);
+                    OrderAction exitAction = isLong ? OrderAction.Sell : OrderAction.BuyToCover;
+                    double targetPx = Instrument.MasterInstrument.RoundToTickSize(
+                        isLong ? entryAvgPrice + (ProfitTargetTicks * TickSize) : entryAvgPrice - (ProfitTargetTicks * TickSize));
+
+                    ResetNearMissTracking();
+                    activeTargetOrder = SubmitOrderUnmanaged(0, exitAction, OrderType.Limit, targetQty, targetPx, 0, "", targetName);
+                    Log(string.Format("BRACKET WATCHDOG -> Missing {0}, re-armed x{1} @ {2:F2} (+{3}t off Avg {4:F2})",
+                        targetName, targetQty, targetPx, ProfitTargetTicks, entryAvgPrice));
                 }
             }
         }
