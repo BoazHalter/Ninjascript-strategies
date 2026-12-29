@@ -28,16 +28,22 @@ namespace NinjaTrader.NinjaScript.Strategies
                 return;
 
             double pointValue    = Instrument.MasterInstrument.PointValue;
-            double openRealUsd   = tradeRealizedPts * pointValue;
+            double openRealUsd   = 0;
             double unrealizedUsd = 0;
 
-            if (openTrackedQty != 0 && entryAvgPrice > 0)
+            // Only include open-trade realized/unrealized PnL while a trade is actually open
+            if (openTrackedQty != 0)
             {
-                double currentPx = CurrentBars[1] >= 0 ? Closes[1][0] : Closes[0][0];
-                double openPts   = openTrackedQty > 0
-                    ? (currentPx - entryAvgPrice) * Math.Abs(openTrackedQty)
-                    : (entryAvgPrice - currentPx) * Math.Abs(openTrackedQty);
-                unrealizedUsd = openPts * pointValue;
+                openRealUsd = tradeRealizedPts * pointValue;
+
+                if (entryAvgPrice > 0)
+                {
+                    double currentPx = CurrentBars[1] >= 0 ? Closes[1][0] : Closes[0][0];
+                    double openPts   = openTrackedQty > 0
+                        ? (currentPx - entryAvgPrice) * Math.Abs(openTrackedQty)
+                        : (entryAvgPrice - currentPx) * Math.Abs(openTrackedQty);
+                    unrealizedUsd = openPts * pointValue;
+                }
             }
 
             double totalDailyUsd = dailyRealizedUsd + openRealUsd + unrealizedUsd;
