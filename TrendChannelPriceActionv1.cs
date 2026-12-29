@@ -92,7 +92,7 @@ namespace NinjaTrader.NinjaScript.Strategies
                 IsUnmanaged           = true;
                 BarsRequiredToTrade   = 2;
                 RealtimeErrorHandling = RealtimeErrorHandling.IgnoreAllErrors;
-                EnableCsvLogging      = true;
+                EnableCsvLogging      = false;
                 MaxInitialStopTicks   = 0;
                 DailyProfitTargetUsd  = 250;
             }
@@ -124,6 +124,7 @@ namespace NinjaTrader.NinjaScript.Strategies
                 CheckDailyProfitTarget();
                 if (!dailyTargetHit)
                 {
+                    VerifyOpenPositionBrackets();
                     ManageTrailingSar();
                     TrackPartialNearMiss();
                 }
