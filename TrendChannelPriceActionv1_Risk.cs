@@ -1,0 +1,142 @@
+#region Using declarations
+using System;
+using NinjaTrader.Cbi;
+using NinjaTrader.NinjaScript;
+#endregion
+
+namespace NinjaTrader.NinjaScript.Strategies
+{
+    public partial class TrendChannelPriceActionv1 : Strategy
+    {
+        private void CheckNewTradingDay(DateTime barTime)
+        {
+            if (currentTradingDate != barTime.Date)
+            {
+                currentTradingDate = barTime.Date;
+                dailyRealizedUsd   = 0;
+                dailyTargetHit     = false;
+                dailyFlattenSent   = false;
+                Log(string.Format("NEW TRADING DAY {0:yyyy-MM-dd} -> Daily PnL reset to $0.00", currentTradingDate));
+            }
+        }
+
+        private void CheckDailyProfitTarget()
+        {
+            if (DailyProfitTargetUsd <= 0 || dailyTargetHit)
+                return;
+
+            double pointValue    = Instrument.MasterInstrument.PointValue;
+            double openRealUsd   = tradeRealizedPts * pointValue;
+            double unrealizedUsd = 0;
+
+            if (openTrackedQty != 0 && entryAvgPrice > 0)
+            {
+                double currentPx = CurrentBars[1] >= 0 ? Closes[1][0] : Closes[0][0];
+                double openPts   = openTrackedQty > 0
+                    ? (currentPx - entryAvgPrice) * Math.Abs(openTrackedQty)
+                    : (entryAvgPrice - currentPx) * Math.Abs(openTrackedQty);
+                unrealizedUsd = openPts * pointValue;
+            }
+
+            double totalDailyUsd = dailyRealizedUsd + openRealUsd + unrealizedUsd;
+
+            if (totalDailyUsd >= DailyProfitTargetUsd)
+            {
+                dailyTargetHit = true;
+                Log(string.Format("DAILY PROFIT TARGET REACHED (Total=${0:F2} [Realized=${1:F2} + OpenReal=${2:F2} + Unreal=${3:F2}] >= ${4:F2}) -> Cancelling & flattening all positions",
+                    totalDailyUsd, dailyRealizedUsd, openRealUsd, unrealizedUsd, DailyProfitTargetUsd));
+
+                CancelAllStrategyOrders();
+
+                int actualQty = GetActualAbsPositionQty();
+                if (actualQty > 0 && !dailyFlattenSent)
+                {
+                    dailyFlattenSent = true;
+                    OrderAction closeAction = Position.MarketPosition == MarketPosition.Long ? OrderAction.Sell : OrderAction.BuyToCover;
+                    SubmitOrderUnmanaged(0, closeAction, OrderType.Market, actualQty, 0, 0, "", "DailyPT_Flatten");
+                    Log(string.Format("FLATTENING OPEN POSITION -> {0} x{1} (Market)", closeAction, actualQty));
+                }
+            }
+        }
+
+        private void ManageTrailingSar()
+        {
+            if (Position.MarketPosition == MarketPosition.Flat || entryAvgPrice <= 0)
+                return;
+
+            bool isLong = Position.MarketPosition == MarketPosition.Long;
+
+            if (SyncSarToOpenQty && !dailyTargetHit)
+                EnsureOppositeOrderIsSarFlip(isLong);
+
+            double currentPx = Closes[1][0];
+            double openTicks = isLong
+                ? (currentPx - entryAvgPrice) / TickSize
+                : (entryAvgPrice - currentPx) / TickSize;
+
+            if (!sarTrailActive && openTicks >= SarTrailTriggerTicks)
+            {
+                sarTrailActive = true;
+                Log(string.Format("TRAILING SAR ACTIVATED (5s) | Trade #{0} {1} | Open={2:F0} ticks",
+                    tradeCounter, tradeDirection, openTicks));
+            }
+
+            if (!sarTrailActive)
+                return;
+
+            int sarQty = GetTargetSarQty();
+
+            if (isLong)
+            {
+                Order shortOrd = FindActiveOrderByName("StraddleShort");
+                if (shortOrd != null)
+                {
+                    double candidateStop  = Instrument.MasterInstrument.RoundToTickSize(Lows[0][1] - TickSize);
+                    double candidateLimit = Instrument.MasterInstrument.RoundToTickSize(candidateStop - TickSize);
+
+                    if (candidateStop > shortOrd.StopPrice + (TickSize * 0.5) && candidateStop < currentPx - TickSize)
+                    {
+                        ChangeOrder(shortOrd, sarQty, candidateLimit, candidateStop);
+                        straddleShortOrder = shortOrd;
+                        Log(string.Format("SAR TRAIL UP (5s) -> StraddleShort x{0} @ {1:F2}/{2:F2} (1m Low[1]={3:F2})",
+                            sarQty, candidateStop, candidateLimit, Lows[0][1]));
+                    }
+                }
+            }
+            else
+            {
+                Order longOrd = FindActiveOrderByName("StraddleLong");
+                if (longOrd != null)
+                {
+                    double candidateStop  = Instrument.MasterInstrument.RoundToTickSize(Highs[0][1] + TickSize);
+                    double candidateLimit = Instrument.MasterInstrument.RoundToTickSize(candidateStop + TickSize);
+
+                    if (candidateStop < longOrd.StopPrice - (TickSize * 0.5) && candidateStop > currentPx + TickSize)
+                    {
+                        ChangeOrder(longOrd, sarQty, candidateLimit, candidateStop);
+                        straddleLongOrder = longOrd;
+                        Log(string.Format("SAR TRAIL DOWN (5s) -> StraddleLong x{0} @ {1:F2}/{2:F2} (1m High[1]={3:F2})",
+                            sarQty, candidateStop, candidateLimit, Highs[0][1]));
+                    }
+                }
+            }
+        }
+
+        private double ApplyMaxInitialStop(bool currentlyLong, double rawStop)
+        {
+            if (MaxInitialStopTicks <= 0 || entryAvgPrice <= 0)
+                return rawStop;
+
+            if (currentlyLong)
+            {
+                double maxStop = Instrument.MasterInstrument.RoundToTickSize(entryAvgPrice - (MaxInitialStopTicks * TickSize));
+                return Math.Max(rawStop, maxStop);
+            }
+            else
+            {
+                double maxStop = Instrument.MasterInstrument.RoundToTickSize(entryAvgPrice + (MaxInitialStopTicks * TickSize));
+                return Math.Min(rawStop, maxStop);
+            }
+        }
+    }
+}
