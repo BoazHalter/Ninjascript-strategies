@@ -8,6 +8,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 {
     public partial class TrendChannelPriceActionv1 : Strategy
     {
+        private const int DailyPtLimitOffsetTicks = 3; // Place DailyPT_Flatten Limit 3 ticks favorable
         private DateTime lastBracketRepairTime = DateTime.MinValue;
 
         private void CheckNewTradingDay(DateTime barTime)
@@ -30,6 +31,7 @@ namespace NinjaTrader.NinjaScript.Strategies
             double pointValue    = Instrument.MasterInstrument.PointValue;
             double openRealUsd   = 0;
             double unrealizedUsd = 0;
+            double currentPx     = CurrentBars[1] >= 0 ? Closes[1][0] : Closes[0][0];
 
             // Only include open-trade realized/unrealized PnL while a trade is actually open
             if (openTrackedQty != 0)
@@ -38,8 +40,7 @@ namespace NinjaTrader.NinjaScript.Strategies
 
                 if (entryAvgPrice > 0)
                 {
-                    double currentPx = CurrentBars[1] >= 0 ? Closes[1][0] : Closes[0][0];
-                    double openPts   = openTrackedQty > 0
+                    double openPts = openTrackedQty > 0
                         ? (currentPx - entryAvgPrice) * Math.Abs(openTrackedQty)
                         : (entryAvgPrice - currentPx) * Math.Abs(openTrackedQty);
                     unrealizedUsd = openPts * pointValue;
@@ -51,7 +52,7 @@ namespace NinjaTrader.NinjaScript.Strategies
             if (totalDailyUsd >= DailyProfitTargetUsd)
             {
                 dailyTargetHit = true;
-                Log(string.Format("DAILY PROFIT TARGET REACHED (Total=${0:F2} [Realized=${1:F2} + OpenReal=${2:F2} + Unreal=${3:F2}] >= ${4:F2}) -> Cancelling & flattening all positions",
+                Log(string.Format("DAILY PROFIT TARGET REACHED (Total=${0:F2} [Realized=${1:F2} + OpenReal=${2:F2} + Unreal=${3:F2}] >= ${4:F2}) -> Cancelling & closing with Limit",
                     totalDailyUsd, dailyRealizedUsd, openRealUsd, unrealizedUsd, DailyProfitTargetUsd));
 
                 CancelAllStrategyOrders();
@@ -60,9 +61,16 @@ namespace NinjaTrader.NinjaScript.Strategies
                 if (actualQty > 0 && !dailyFlattenSent)
                 {
                     dailyFlattenSent = true;
-                    OrderAction closeAction = Position.MarketPosition == MarketPosition.Long ? OrderAction.Sell : OrderAction.BuyToCover;
-                    SubmitOrderUnmanaged(0, closeAction, OrderType.Market, actualQty, 0, 0, "", "DailyPT_Flatten");
-                    Log(string.Format("FLATTENING OPEN POSITION -> {0} x{1} (Market)", closeAction, actualQty));
+                    bool isLong = Position.MarketPosition == MarketPosition.Long;
+                    OrderAction closeAction = isLong ? OrderAction.Sell : OrderAction.BuyToCover;
+                    double limitPx = Instrument.MasterInstrument.RoundToTickSize(
+                        isLong
+                            ? currentPx + (DailyPtLimitOffsetTicks * TickSize)
+                            : currentPx - (DailyPtLimitOffsetTicks * TickSize));
+
+                    SubmitOrderUnmanaged(0, closeAction, OrderType.Limit, actualQty, limitPx, 0, "", "DailyPT_Flatten");
+                    Log(string.Format("CLOSING OPEN POSITION (LIMIT +{0}t fav) -> {1} x{2} @ {3:F2} (Mkt={4:F2})",
+                        DailyPtLimitOffsetTicks, closeAction, actualQty, limitPx, currentPx));
                 }
             }
         }
