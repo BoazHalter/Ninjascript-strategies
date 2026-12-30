@@ -1,46 +1,485 @@
-public partial class TradingSpecifications
+#region Using declarations
+using System;
+using System.ComponentModel.DataAnnotations;
+using System.Globalization;
+using System.IO;
+using System.Text;
+using NinjaTrader.Cbi;
+using NinjaTrader.Data;
+using NinjaTrader.NinjaScript;
+#endregion
+
+namespace NinjaTrader.NinjaScript.Strategies
 {
-    public void Entry(string strategyName)
+    public class TrendChannelPriceAction : Strategy
     {
-        string instrumentFullName = Instrument.FullName.ToString();
+        private const int  BaseQty              = 3;     // Initial entry size per direction
+        private const int  PartialQty           = 2;     // Take 2 contracts off at profit target
+        private const int  AddOnQty             = 2;     // Re-add 2 contracts off recent 1m wick after partial fills
+        private const int  SarFlipQty           = 6;     // Fixed SAR size when SyncSarToOpenQty = false
+        private const bool SyncSarToOpenQty     = false; // true = always flip to clean BaseQty (3)
+        private const int  MaxPositionQty       = 6;     // Hard cap on open position size
+        private const int  ProfitTargetTicks    = 21;    // +5.25 pts partial target (off new average entry)
+        private const int  SarTrailTriggerTicks = 25;    // Activate trailing SAR at +25 ticks (+6.25 pts)
 
-        switch (instrumentFullName)
+        private Order straddleLongOrder  = null;
+        private Order straddleShortOrder = null;
+        private Order activeTargetOrder  = null;
+        private Order activeAddOnOrder   = null;
+
+        private bool   straddleSubmitted  = false;
+        private bool   sarTrailActive     = false;
+        private bool   longRetryUsed      = false;
+        private bool   shortRetryUsed     = false;
+        private double entryAvgPrice      = 0;
+
+        // Telemetry
+        private readonly object logLock = new object();
+        private string csvFilePath = string.Empty;
+        private int tradeCounter = 0;
+        private DateTime tradeStartTime;
+        private string tradeDirection = string.Empty;
+        private double tradeRealizedPts = 0;
+        private double openWeightedCost = 0;
+        private int openTrackedQty = 0;
+        private string lastExitOrderName = string.Empty;
+
+        [NinjaScriptProperty]
+        [Display(Name = "Enable CSV Logging", Order = 1, GroupName = "Settings")]
+        public bool EnableCsvLogging { get; set; }
+
+        protected override void OnStateChange()
         {
-                case instrumentFullName.Contains("MES"):
-                Log("Submitting Entry orders for: " + instrumentFullName);
+            if (State == State.SetDefaults)
+            {
+                Name                  = "TrendChannelPriceAction";
+                Calculate             = Calculate.OnEachTick;
+                IsUnmanaged           = true;
+                BarsRequiredToTrade   = 2;
+                RealtimeErrorHandling = RealtimeErrorHandling.IgnoreAllErrors;
+                EnableCsvLogging      = true;
+            }
+            else if (State == State.Configure)
+            {
+                // Secondary 5-second data series for fast order management
+                AddDataSeries(BarsPeriodType.Second, 5);
+            }
+            else if (State == State.DataLoaded && EnableCsvLogging)
+            {
+                InitializeCsvLog();
+            }
+            else if (State == State.Realtime)
+            {
+                Print(string.Format("=== REALTIME READY — 1m+5s | Base={0} | RepeatPartial={1} @ +{2}t (Avg) | AddOn={3} | SAR={4} | MaxPos={5} | Trail=+{6}t ===",
+                    BaseQty, PartialQty, ProfitTargetTicks, AddOnQty,
+                    SyncSarToOpenQty ? "SYNC(open+3)" : "FIXED(" + SarFlipQty + ")",
+                    MaxPositionQty, SarTrailTriggerTicks));
+            }
+        }
 
-                // MES entry orders
-                Log("Submit Long 1a share at: " + (GetCurrentBid(0) - TickSize * 2).ToString());
-                EnterLongLimit(2, GetCurrentBid(0) - TickSize * 2, "Long 1a");
+        private int GetTargetSarQty(int absOpenQty)
+        {
+            return SyncSarToOpenQty ? Math.Max(BaseQty, absOpenQty) + BaseQty : SarFlipQty;
+        }
 
-                Log("Submit Long 1b share at: " + (GetCurrentBid(0) - TickSize * 6).ToString());
-                EnterLongLimit(1, GetCurrentBid(0) - TickSize * 6, "Long 1b");
+        protected override void OnBarUpdate()
+        {
+            if (State != State.Realtime || CurrentBars[0] < 2)
+                return;
 
-                Log("Submit Long 1c share at: " + (Low[1] - TickSize * 13).ToString());
-                EnterLongLimit(1, Low[1] - TickSize * 14, "Long 1c");
-                break;
-            case instrumentFullName.Contains("MNQ"):
-                Log("Submitting Entry orders for: " + instrumentFullName);
+            // Secondary 5-second series: fast order management & trailing SAR
+            if (BarsInProgress == 1)
+            {
+                ManageTrailingSar();
+                return;
+            }
 
-                // MNQ entry orders
-                Log("Submit Long 1a share at: " + (Low[1] - TickSize * 9).ToString());
-                EnterLongLimit(2, Low[1] - TickSize * 9, "Long 1a");
+            // Primary 1-minute series: initial 3L / 3S straddle when flat
+            if (BarsInProgress == 0 && Position.MarketPosition == MarketPosition.Flat && !straddleSubmitted)
+            {
+                longRetryUsed  = false;
+                shortRetryUsed = false;
 
-                Log("Submit Long 1b share at: " + (Low[1] - TickSize * 13).ToString());
-                EnterLongLimit(1, Low[1] - TickSize * 13, "Long 1b");
+                double currentPx = CurrentBars[1] >= 0 ? Closes[1][0] : Closes[0][0];
+                double longPx    = Instrument.MasterInstrument.RoundToTickSize(Highs[0][1] + TickSize);
+                double shortPx   = Instrument.MasterInstrument.RoundToTickSize(Lows[0][1] - TickSize);
 
-                Log("Submit Long 1c share at: " + (Low[1] - TickSize * 18).ToString());
-                EnterLongLimit(1, Low[1] - TickSize * 18, "Long 1c");
-                break;
+                SubmitStraddleLeg(true,  BaseQty, longPx,  currentPx, false);
+                SubmitStraddleLeg(false, BaseQty, shortPx, currentPx, false);
 
-            default:
-                Log("Unsupported instrument: " + instrumentFullName);
-                break;
+                straddleSubmitted = true;
+            }
+        }
+
+        private void SubmitStraddleLeg(bool isLong, int qty, double targetPx, double currentPx, bool forceLimit)
+        {
+            if (isLong)
+            {
+                if (!forceLimit && targetPx > currentPx + TickSize)
+                {
+                    double limitPx = Instrument.MasterInstrument.RoundToTickSize(targetPx + TickSize);
+                    straddleLongOrder = SubmitOrderUnmanaged(0, OrderAction.Buy, OrderType.StopLimit, qty, limitPx, targetPx, "", "StraddleLong");
+                    Print(string.Format("SUBMITTING LONG (StopLimit) @ {0:HH:mm:ss} | x{1} {2:F2}/{3:F2} (Mkt={4:F2})",
+                        Times[0][0], qty, targetPx, limitPx, currentPx));
+                }
+                else
+                {
+                    double limitPx = targetPx < currentPx ? targetPx : Instrument.MasterInstrument.RoundToTickSize(currentPx - TickSize);
+                    straddleLongOrder = SubmitOrderUnmanaged(0, OrderAction.Buy, OrderType.Limit, qty, limitPx, 0, "", "StraddleLong");
+                    Print(string.Format("SUBMITTING LONG (Limit) @ {0:HH:mm:ss} | x{1} {2:F2} (Mkt={3:F2})",
+                        Times[0][0], qty, limitPx, currentPx));
+                }
+            }
+            else
+            {
+                if (!forceLimit && targetPx < currentPx - TickSize)
+                {
+                    double limitPx = Instrument.MasterInstrument.RoundToTickSize(targetPx - TickSize);
+                    straddleShortOrder = SubmitOrderUnmanaged(0, OrderAction.SellShort, OrderType.StopLimit, qty, limitPx, targetPx, "", "StraddleShort");
+                    Print(string.Format("SUBMITTING SHORT (StopLimit) @ {0:HH:mm:ss} | x{1} {2:F2}/{3:F2} (Mkt={4:F2})",
+                        Times[0][0], qty, targetPx, limitPx, currentPx));
+                }
+                else
+                {
+                    double limitPx = targetPx > currentPx ? targetPx : Instrument.MasterInstrument.RoundToTickSize(currentPx + TickSize);
+                    straddleShortOrder = SubmitOrderUnmanaged(0, OrderAction.SellShort, OrderType.Limit, qty, limitPx, 0, "", "StraddleShort");
+                    Print(string.Format("SUBMITTING SHORT (Limit) @ {0:HH:mm:ss} | x{1} {2:F2} (Mkt={3:F2})",
+                        Times[0][0], qty, limitPx, currentPx));
+                }
+            }
+        }
+
+        private void ManageTrailingSar()
+        {
+            if (Position.MarketPosition == MarketPosition.Flat || entryAvgPrice <= 0)
+                return;
+
+            double currentPx = Closes[1][0];
+            bool isLong = Position.MarketPosition == MarketPosition.Long;
+            double openTicks = isLong
+                ? (currentPx - entryAvgPrice) / TickSize
+                : (entryAvgPrice - currentPx) / TickSize;
+
+            if (!sarTrailActive && openTicks >= SarTrailTriggerTicks)
+            {
+                sarTrailActive = true;
+                Print(string.Format("TRAILING SAR ACTIVATED (5s) @ {0:HH:mm:ss} | Trade #{1} {2} | Open={3:F0} ticks",
+                    Times[1][0], tradeCounter, tradeDirection, openTicks));
+            }
+
+            if (!sarTrailActive)
+                return;
+
+            int sarQty = GetTargetSarQty(Math.Abs(openTrackedQty));
+
+            if (isLong && IsOrderActive(straddleShortOrder))
+            {
+                double candidateStop  = Instrument.MasterInstrument.RoundToTickSize(Lows[0][1] - TickSize);
+                double candidateLimit = Instrument.MasterInstrument.RoundToTickSize(candidateStop - TickSize);
+
+                if (candidateStop > straddleShortOrder.StopPrice + (TickSize * 0.5) && candidateStop < currentPx - TickSize)
+                {
+                    ChangeOrder(straddleShortOrder, sarQty, candidateLimit, candidateStop);
+                    Print(string.Format("SAR TRAIL UP (5s) -> StraddleShort x{0} @ {1:F2}/{2:F2} (1m Low[1]={3:F2})",
+                        sarQty, candidateStop, candidateLimit, Lows[0][1]));
+                }
+            }
+            else if (!isLong && IsOrderActive(straddleLongOrder))
+            {
+                double candidateStop  = Instrument.MasterInstrument.RoundToTickSize(Highs[0][1] + TickSize);
+                double candidateLimit = Instrument.MasterInstrument.RoundToTickSize(candidateStop + TickSize);
+
+                if (candidateStop < straddleLongOrder.StopPrice - (TickSize * 0.5) && candidateStop > currentPx + TickSize)
+                {
+                    ChangeOrder(straddleLongOrder, sarQty, candidateLimit, candidateStop);
+                    Print(string.Format("SAR TRAIL DOWN (5s) -> StraddleLong x{0} @ {1:F2}/{2:F2} (1m High[1]={3:F2})",
+                        sarQty, candidateStop, candidateLimit, Highs[0][1]));
+                }
+            }
+        }
+
+        protected override void OnOrderUpdate(Order order, double limitPrice, double stopPrice,
+            int quantity, int filled, double averageFillPrice, OrderState orderState,
+            DateTime time, ErrorCode error, string nativeError)
+        {
+            if (orderState == OrderState.Rejected || orderState == OrderState.Cancelled)
+                Print(string.Format("ORDER UPDATE | {0} | State={1} | Qty={2} | Stop={3:F2} Lim={4:F2} | Err={5} | {6}",
+                    order.Name, orderState, quantity, stopPrice, limitPrice, error, nativeError));
+
+            // One-time auto-retry as Limit if an initial straddle leg is rejected
+            if (orderState == OrderState.Rejected && Position.MarketPosition == MarketPosition.Flat)
+            {
+                double currentPx = CurrentBars[1] >= 0 ? Closes[1][0] : Closes[0][0];
+
+                if (order.Name == "StraddleLong" && !longRetryUsed)
+                {
+                    longRetryUsed = true;
+                    double retryPx = Instrument.MasterInstrument.RoundToTickSize(Highs[0][1] + TickSize);
+                    Print("RETRYING StraddleLong as Limit after rejection...");
+                    SubmitStraddleLeg(true, BaseQty, retryPx, currentPx, true);
+                }
+                else if (order.Name == "StraddleShort" && !shortRetryUsed)
+                {
+                    shortRetryUsed = true;
+                    double retryPx = Instrument.MasterInstrument.RoundToTickSize(Lows[0][1] - TickSize);
+                    Print("RETRYING StraddleShort as Limit after rejection...");
+                    SubmitStraddleLeg(false, BaseQty, retryPx, currentPx, true);
+                }
+            }
+        }
+
+        protected override void OnExecutionUpdate(Execution execution, string executionId,
+            double price, int quantity, MarketPosition marketPosition, string orderId, DateTime time)
+        {
+            if (execution.Order == null ||
+                (execution.Order.OrderState != OrderState.Filled &&
+                 execution.Order.OrderState != OrderState.PartFilled))
+                return;
+
+            string ordName = execution.Order.Name;
+            bool isBuyFill = (execution.Order.OrderAction == OrderAction.Buy || execution.Order.OrderAction == OrderAction.BuyToCover);
+            int signedFill = isBuyFill ? quantity : -quantity;
+
+            if (openTrackedQty == 0)
+            {
+                OpenNewTrade(time, isBuyFill, price, quantity);
+                EnsureOppositeOrderIsSarFlip(isBuyFill);
+            }
+            else if (Math.Sign(signedFill) == Math.Sign(openTrackedQty))
+            {
+                openWeightedCost += price * quantity;
+                openTrackedQty   += signedFill;
+                entryAvgPrice     = openWeightedCost / Math.Abs(openTrackedQty);
+                Print(string.Format("ADD-ON FILLED ({0} x{1}) @ {2:F2} | OpenQty={3} | NewAvg={4:F2}",
+                    ordName, quantity, price, Math.Abs(openTrackedQty), entryAvgPrice));
+
+                // If initial entry filled in pieces (e.g. x1 then x2), resize partial target up to PartialQty (2)
+                if (IsOrderActive(activeTargetOrder) && activeTargetOrder.Quantity < PartialQty && Math.Abs(openTrackedQty) >= PartialQty)
+                {
+                    ChangeOrder(activeTargetOrder, PartialQty, activeTargetOrder.LimitPrice, 0);
+                    Print(string.Format("TARGET RESIZED -> {0} x{1} @ {2:F2}",
+                        activeTargetOrder.Name, PartialQty, activeTargetOrder.LimitPrice));
+                }
+
+                // If this was an Add-On fill, re-arm a fresh partial target off the NEW average entry price
+                if (ordName.Contains("AddOn") && ProfitTargetTicks > 0 && PartialQty > 0
+                    && !IsOrderActive(activeTargetOrder) && Math.Abs(openTrackedQty) >= PartialQty)
+                {
+                    bool isLong = openTrackedQty > 0;
+                    OrderAction exitAction = isLong ? OrderAction.Sell : OrderAction.BuyToCover;
+                    double targetPx = Instrument.MasterInstrument.RoundToTickSize(
+                        isLong ? entryAvgPrice + (ProfitTargetTicks * TickSize) : entryAvgPrice - (ProfitTargetTicks * TickSize));
+
+                    activeTargetOrder = SubmitOrderUnmanaged(0, exitAction, OrderType.Limit, PartialQty, targetPx, 0, "",
+                        isLong ? "TargetLong" : "TargetShort");
+
+                    Print(string.Format("REPEAT PARTIAL ARMED -> {0} x{1} @ {2:F2} (+{3}t off NewAvg {4:F2})",
+                        activeTargetOrder.Name, PartialQty, targetPx, ProfitTargetTicks, entryAvgPrice));
+                }
+
+                if (SyncSarToOpenQty)
+                    EnsureOppositeOrderIsSarFlip(openTrackedQty > 0);
+            }
+            else
+            {
+                int absOpen = Math.Abs(openTrackedQty);
+                int closedQty = Math.Min(absOpen, quantity);
+                double avgEntry = openWeightedCost / absOpen;
+                double closedPts = openTrackedQty > 0 ? (price - avgEntry) * closedQty : (avgEntry - price) * closedQty;
+                tradeRealizedPts += closedPts;
+                lastExitOrderName = ordName;
+
+                int remainingFlipQty = quantity - closedQty;
+                openTrackedQty = (openTrackedQty > 0 ? openTrackedQty - closedQty : openTrackedQty + closedQty);
+                openWeightedCost = avgEntry * Math.Abs(openTrackedQty);
+
+                if (openTrackedQty != 0)
+                {
+                    bool currentlyLong = openTrackedQty > 0;
+                    int absRemaining = Math.Abs(openTrackedQty);
+                    int sarQty = GetTargetSarQty(absRemaining);
+
+                    if (SyncSarToOpenQty)
+                        EnsureOppositeOrderIsSarFlip(currentlyLong);
+
+                    Print(string.Format("PARTIAL FILLED ({0} x{1}) @ {2:F2} | {3} left open | SAR=x{4}",
+                        ordName, quantity, price, absRemaining, sarQty));
+
+                    // Submit 2-contract add-on off the recent 1-min wick using actual fill price (not lagging 5s bar)
+                    if (ordName.Contains("Target") && !IsOrderActive(activeAddOnOrder) && absRemaining + AddOnQty <= MaxPositionQty)
+                    {
+                        double currentPx = price;
+                        if (currentlyLong)
+                        {
+                            double addPrice = Instrument.MasterInstrument.RoundToTickSize(Highs[0][1] + TickSize);
+                            if (addPrice < currentPx - TickSize)
+                            {
+                                activeAddOnOrder = SubmitOrderUnmanaged(0, OrderAction.Buy, OrderType.Limit, AddOnQty, addPrice, 0, "", "AddOnLong");
+                                Print(string.Format("ADD-ON ARMED (Limit) -> AddOnLong x{0} @ {1:F2} (Fill={2:F2})", AddOnQty, addPrice, currentPx));
+                            }
+                            else if (addPrice > currentPx + TickSize)
+                            {
+                                double addLimit = Instrument.MasterInstrument.RoundToTickSize(addPrice + TickSize);
+                                activeAddOnOrder = SubmitOrderUnmanaged(0, OrderAction.Buy, OrderType.StopLimit, AddOnQty, addLimit, addPrice, "", "AddOnLong");
+                                Print(string.Format("ADD-ON ARMED (StopLimit) -> AddOnLong x{0} @ {1:F2}/{2:F2} (Fill={3:F2})", AddOnQty, addPrice, addLimit, currentPx));
+                            }
+                        }
+                        else
+                        {
+                            double addPrice = Instrument.MasterInstrument.RoundToTickSize(Lows[0][1] - TickSize);
+                            if (addPrice > currentPx + TickSize)
+                            {
+                                activeAddOnOrder = SubmitOrderUnmanaged(0, OrderAction.SellShort, OrderType.Limit, AddOnQty, addPrice, 0, "", "AddOnShort");
+                                Print(string.Format("ADD-ON ARMED (Limit) -> AddOnShort x{0} @ {1:F2} (Fill={2:F2})", AddOnQty, addPrice, currentPx));
+                            }
+                            else if (addPrice < currentPx - TickSize)
+                            {
+                                double addLimit = Instrument.MasterInstrument.RoundToTickSize(addPrice - TickSize);
+                                activeAddOnOrder = SubmitOrderUnmanaged(0, OrderAction.SellShort, OrderType.StopLimit, AddOnQty, addLimit, addPrice, "", "AddOnShort");
+                                Print(string.Format("ADD-ON ARMED (StopLimit) -> AddOnShort x{0} @ {1:F2}/{2:F2} (Fill={3:F2})", AddOnQty, addPrice, addLimit, currentPx));
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    CloseCurrentTrade(time, price);
+
+                    if (remainingFlipQty > 0)
+                    {
+                        OpenNewTrade(time, isBuyFill, price, remainingFlipQty);
+                        EnsureOppositeOrderIsSarFlip(isBuyFill);
+                    }
+                    else
+                    {
+                        CancelIfWorking(straddleLongOrder);
+                        CancelIfWorking(straddleShortOrder);
+                        straddleSubmitted = false;
+                    }
+                }
+            }
+        }
+
+        private void OpenNewTrade(DateTime time, bool isLong, double price, int qty)
+        {
+            tradeCounter++;
+            tradeStartTime   = time;
+            tradeDirection   = isLong ? "Long" : "Short";
+            tradeRealizedPts = 0;
+            openWeightedCost = price * qty;
+            openTrackedQty   = isLong ? qty : -qty;
+            entryAvgPrice    = price;
+            sarTrailActive   = false;
+
+            CancelIfWorking(activeTargetOrder);
+            CancelIfWorking(activeAddOnOrder);
+
+            if (ProfitTargetTicks > 0 && PartialQty > 0)
+            {
+                int targetQty = Math.Min(PartialQty, qty);
+                OrderAction exitAction = isLong ? OrderAction.Sell : OrderAction.BuyToCover;
+                double targetPx = Instrument.MasterInstrument.RoundToTickSize(
+                    isLong ? price + (ProfitTargetTicks * TickSize) : price - (ProfitTargetTicks * TickSize));
+
+                activeTargetOrder = SubmitOrderUnmanaged(0, exitAction, OrderType.Limit, targetQty, targetPx, 0, "",
+                    isLong ? "TargetLong" : "TargetShort");
+
+                Print(string.Format("TRADE #{0} {1} x{2} OPEN @ {3:F2} | Partial PT={4:F2} (x{5}, +{6}t) | SAR=x{7}",
+                    tradeCounter, tradeDirection, qty, price, targetPx, targetQty, ProfitTargetTicks, GetTargetSarQty(qty)));
+            }
+        }
+
+        private void EnsureOppositeOrderIsSarFlip(bool currentlyLong)
+        {
+            int sarQty = GetTargetSarQty(Math.Abs(openTrackedQty));
+
+            if (currentlyLong)
+            {
+                if (IsOrderActive(straddleShortOrder))
+                {
+                    ChangeOrder(straddleShortOrder, sarQty, straddleShortOrder.LimitPrice, straddleShortOrder.StopPrice);
+                    Print(string.Format("SAR ARMED -> StraddleShort x{0} @ {1:F2}/{2:F2}",
+                        sarQty, straddleShortOrder.StopPrice, straddleShortOrder.LimitPrice));
+                }
+                else
+                {
+                    double shortStop  = Instrument.MasterInstrument.RoundToTickSize(Lows[0][1] - TickSize);
+                    double shortLimit = Instrument.MasterInstrument.RoundToTickSize(shortStop - TickSize);
+                    straddleShortOrder = SubmitOrderUnmanaged(0, OrderAction.SellShort, OrderType.StopLimit, sarQty, shortLimit, shortStop, "", "StraddleShort");
+                    Print(string.Format("SAR RE-SUBMITTED -> StraddleShort x{0} @ {1:F2}/{2:F2}", sarQty, shortStop, shortLimit));
+                }
+            }
+            else
+            {
+                if (IsOrderActive(straddleLongOrder))
+                {
+                    ChangeOrder(straddleLongOrder, sarQty, straddleLongOrder.LimitPrice, straddleLongOrder.StopPrice);
+                    Print(string.Format("SAR ARMED -> StraddleLong x{0} @ {1:F2}/{2:F2}",
+                        sarQty, straddleLongOrder.StopPrice, straddleLongOrder.LimitPrice));
+                }
+                else
+                {
+                    double longStop  = Instrument.MasterInstrument.RoundToTickSize(Highs[0][1] + TickSize);
+                    double longLimit = Instrument.MasterInstrument.RoundToTickSize(longStop + TickSize);
+                    straddleLongOrder = SubmitOrderUnmanaged(0, OrderAction.Buy, OrderType.StopLimit, sarQty, longLimit, longStop, "", "StraddleLong");
+                    Print(string.Format("SAR RE-SUBMITTED -> StraddleLong x{0} @ {1:F2}/{2:F2}", sarQty, longStop, longLimit));
+                }
+            }
+        }
+
+        private void CloseCurrentTrade(DateTime time, double price)
+        {
+            double grossUsd = tradeRealizedPts * Instrument.MasterInstrument.PointValue;
+            Print(string.Format("TRADE #{0} {1} CLOSED ({2}) | PnL={3:F2} pts (${4:F2})",
+                tradeCounter, tradeDirection, lastExitOrderName, tradeRealizedPts, grossUsd));
+
+            WriteCsvRow(time, tradeCounter, tradeDirection, lastExitOrderName, price, tradeRealizedPts, grossUsd);
+            CancelIfWorking(activeTargetOrder);
+            CancelIfWorking(activeAddOnOrder);
+            entryAvgPrice  = 0;
+            sarTrailActive = false;
+        }
+
+        private bool IsOrderActive(Order o)
+        {
+            return o != null && (o.OrderState == OrderState.Working || o.OrderState == OrderState.Accepted || o.OrderState == OrderState.Submitted);
+        }
+
+        private void CancelIfWorking(Order o)
+        {
+            if (IsOrderActive(o))
+                CancelOrder(o);
+        }
+
+        private void InitializeCsvLog()
+        {
+            try
+            {
+                string traceDir = Path.Combine(NinjaTrader.Core.Globals.UserDataDir, "trace");
+                if (!Directory.Exists(traceDir))
+                    Directory.CreateDirectory(traceDir);
+                string fileName = string.Format("TrendChannel_{0}_{1:yyyy-MM-dd_HHmmss}.csv",
+                    Instrument.MasterInstrument.Name.Replace(" ", "_"), DateTime.Now);
+                csvFilePath = Path.Combine(traceDir, fileName);
+                lock (logLock)
+                {
+                    File.WriteAllText(csvFilePath, "Timestamp,TradeNum,Direction,ExitReason,ExitPrice,GrossPnL_Pts,GrossPnL_USD" + Environment.NewLine, Encoding.UTF8);
+                }
+            }
+            catch (Exception ex) { Print("CSV init error: " + ex.Message); }
+        }
+
+        private void WriteCsvRow(DateTime ts, int tradeNum, string dir, string exitReason, double price, double pnlPts, double pnlUsd)
+        {
+            if (!EnableCsvLogging || string.IsNullOrEmpty(csvFilePath)) return;
+            try
+            {
+                string row = string.Format(CultureInfo.InvariantCulture,
+                    "{0:yyyy-MM-dd HH:mm:ss},{1},{2},{3},{4:F2},{5:F2},{6:F2}",
+                    ts, tradeNum, dir, exitReason, price, pnlPts, pnlUsd);
+                lock (logLock) { File.AppendAllText(csvFilePath, row + Environment.NewLine, Encoding.UTF8); }
+            }
+            catch (Exception ex) { Print("CSV write error: " + ex.Message); }
         }
     }
-   
-    // Additional instrument specifications
-    public int Size { get; set; }         // Number of shares
-    public int StopLoss { get; set; }      // Stop-loss in ticks or other units
-    public int Profit { get; set; }        // Profit target (partial, runner, etc.)
 }
