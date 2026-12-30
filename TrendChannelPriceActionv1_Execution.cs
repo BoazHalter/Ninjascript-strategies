@@ -10,6 +10,9 @@ namespace NinjaTrader.NinjaScript.Strategies
     public partial class TrendChannelPriceActionv1 : Strategy
     {
         private DateTime lastSarSubmitTime = DateTime.MinValue;
+        private DateTime lastSarSyncTime   = DateTime.MinValue;
+        private int      lastSarSyncQty    = -1;
+        private string   lastSarSyncName   = string.Empty;
 
         private int GetActualAbsPositionQty()
         {
@@ -394,6 +397,9 @@ namespace NinjaTrader.NinjaScript.Strategies
             targetRetryUsed        = false;
             currentTradeHitPartial = false;
             oversizeTrimSent       = false;
+            lastSarSyncQty         = -1;
+            lastSarSyncName        = string.Empty;
+            lastSarSyncTime        = DateTime.MinValue;
             ResetNearMissTracking();
 
             CancelAllWorkingByName("TargetLong");
@@ -443,8 +449,16 @@ namespace NinjaTrader.NinjaScript.Strategies
 
             if (existing != null)
             {
-                if (existing.Quantity != sarQty)
+                bool alreadySyncedRecently = (targetName == lastSarSyncName &&
+                                              sarQty == lastSarSyncQty &&
+                                              (DateTime.Now - lastSarSyncTime).TotalMilliseconds < 500);
+
+                if (existing.Quantity != sarQty && !alreadySyncedRecently)
                 {
+                    lastSarSyncName = targetName;
+                    lastSarSyncQty  = sarQty;
+                    lastSarSyncTime = DateTime.Now;
+
                     ChangeOrder(existing, sarQty, existing.LimitPrice, existing.StopPrice);
                     Log(string.Format("SAR SYNCED -> {0} x{1} (ActualPos={2}) @ {3:F2}/{4:F2}",
                         targetName, sarQty, refQty, existing.StopPrice, existing.LimitPrice));
@@ -526,6 +540,9 @@ namespace NinjaTrader.NinjaScript.Strategies
             entryAvgPrice    = 0;
             sarTrailActive   = false;
             oversizeTrimSent = false;
+            lastSarSyncQty   = -1;
+            lastSarSyncName  = string.Empty;
+            lastSarSyncTime  = DateTime.MinValue;
             ResetNearMissTracking();
         }
 
