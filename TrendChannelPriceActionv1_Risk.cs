@@ -9,7 +9,9 @@ namespace NinjaTrader.NinjaScript.Strategies
     public partial class TrendChannelPriceActionv1 : Strategy
     {
         private const int DailyPtLimitOffsetTicks = 3; // Place DailyPT_Flatten Limit 3 ticks favorable
+        private const int NearMissStopOffsetTicks = 0; // 0 = exact breakeven, -4 = 4t risk buffer, +2 = lock +2t profit
         private DateTime lastBracketRepairTime = DateTime.MinValue;
+        private bool nearMissTightenApplied = false;
 
         private void CheckNewTradingDay(DateTime barTime)
         {
@@ -132,7 +134,10 @@ namespace NinjaTrader.NinjaScript.Strategies
         private void ManageTrailingSar()
         {
             if (Position.MarketPosition == MarketPosition.Flat || entryAvgPrice <= 0)
+            {
+                nearMissTightenApplied = false;
                 return;
+            }
 
             bool isLong = Position.MarketPosition == MarketPosition.Long;
 
@@ -140,6 +145,54 @@ namespace NinjaTrader.NinjaScript.Strategies
                 EnsureOppositeOrderIsSarFlip(isLong);
 
             double currentPx = Closes[1][0];
+            int sarQty = GetTargetSarQty();
+
+            // 1. Reset tighten flag whenever a new leg clears nearMissCount
+            if (nearMissCount == 0)
+                nearMissTightenApplied = false;
+
+            // 2. Early Stop-Tightening Trigger: Near-Miss (+17t / <= 4t from PT)
+            if (nearMissCount > 0 && !nearMissTightenApplied)
+            {
+                if (isLong)
+                {
+                    Order shortOrd = FindActiveOrderByName("StraddleShort");
+                    if (shortOrd != null)
+                    {
+                        double tightenStop  = Instrument.MasterInstrument.RoundToTickSize(entryAvgPrice + (NearMissStopOffsetTicks * TickSize));
+                        double tightenLimit = Instrument.MasterInstrument.RoundToTickSize(tightenStop - TickSize);
+
+                        if (tightenStop > shortOrd.StopPrice + (TickSize * 0.5) && tightenStop < currentPx - TickSize)
+                        {
+                            ChangeOrder(shortOrd, sarQty, tightenLimit, tightenStop);
+                            straddleShortOrder = shortOrd;
+                            nearMissTightenApplied = true;
+                            Log(string.Format("NEAR-MISS TIGHTEN (5s) -> StraddleShort x{0} @ {1:F2}/{2:F2} (Avg={3:F2}, Offset={4}t)",
+                                sarQty, tightenStop, tightenLimit, entryAvgPrice, NearMissStopOffsetTicks));
+                        }
+                    }
+                }
+                else
+                {
+                    Order longOrd = FindActiveOrderByName("StraddleLong");
+                    if (longOrd != null)
+                    {
+                        double tightenStop  = Instrument.MasterInstrument.RoundToTickSize(entryAvgPrice - (NearMissStopOffsetTicks * TickSize));
+                        double tightenLimit = Instrument.MasterInstrument.RoundToTickSize(tightenStop + TickSize);
+
+                        if (tightenStop < longOrd.StopPrice - (TickSize * 0.5) && tightenStop > currentPx + TickSize)
+                        {
+                            ChangeOrder(longOrd, sarQty, tightenLimit, tightenStop);
+                            straddleLongOrder = longOrd;
+                            nearMissTightenApplied = true;
+                            Log(string.Format("NEAR-MISS TIGHTEN (5s) -> StraddleLong x{0} @ {1:F2}/{2:F2} (Avg={3:F2}, Offset={4}t)",
+                                sarQty, tightenStop, tightenLimit, entryAvgPrice, NearMissStopOffsetTicks));
+                        }
+                    }
+                }
+            }
+
+            // 3. Standard Trailing SAR (+25t trigger + previous 1m bar wick)
             double openTicks = isLong
                 ? (currentPx - entryAvgPrice) / TickSize
                 : (entryAvgPrice - currentPx) / TickSize;
@@ -153,8 +206,6 @@ namespace NinjaTrader.NinjaScript.Strategies
 
             if (!sarTrailActive)
                 return;
-
-            int sarQty = GetTargetSarQty();
 
             if (isLong)
             {
