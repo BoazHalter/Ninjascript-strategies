@@ -83,18 +83,24 @@ namespace NinjaTrader.NinjaScript.Strategies
         [Display(Name = "Daily Profit Target USD (0 = Disabled)", Order = 3, GroupName = "Settings")]
         public double DailyProfitTargetUsd { get; set; }
 
+        [NinjaScriptProperty]
+        [Range(-40, 40)]
+        [Display(Name = "Near-Miss Stop Offset Ticks (0 = BE)", Order = 4, GroupName = "Settings")]
+        public int NearMissStopOffsetTicks { get; set; }
+
         protected override void OnStateChange()
         {
             if (State == State.SetDefaults)
             {
-                Name                  = "TrendChannelPriceActionv1";
-                Calculate             = Calculate.OnEachTick;
-                IsUnmanaged           = true;
-                BarsRequiredToTrade   = 2;
-                RealtimeErrorHandling = RealtimeErrorHandling.IgnoreAllErrors;
-                EnableCsvLogging      = false;
-                MaxInitialStopTicks   = 0;
-                DailyProfitTargetUsd  = 250;
+                Name                    = "TrendChannelPriceActionv1";
+                Calculate               = Calculate.OnEachTick;
+                IsUnmanaged             = true;
+                BarsRequiredToTrade     = 2;
+                RealtimeErrorHandling   = RealtimeErrorHandling.IgnoreAllErrors;
+                EnableCsvLogging        = false;
+                MaxInitialStopTicks     = 0;
+                DailyProfitTargetUsd    = 250;
+                NearMissStopOffsetTicks = 0;
             }
             else if (State == State.Configure)
             {
@@ -106,8 +112,8 @@ namespace NinjaTrader.NinjaScript.Strategies
             }
             else if (State == State.Realtime)
             {
-                Log(string.Format("=== REALTIME READY — 1m+5s | Base={0} | FlatReset={1}b | RepeatPartial={2} @ +{3}t (Avg) | NearMiss<={4}t | MaxInitStop={5} | DailyPT={6} | FlipPause={7}L/{8}b | MaxPos={9} | Trail=+{10}t ===",
-                    BaseQty, FlatStraddleMaxBars, PartialQty, ProfitTargetTicks, NearMissThresholdTicks,
+                Log(string.Format("=== REALTIME READY — 1m+5s | Base={0} | FlatReset={1}b | RepeatPartial={2} @ +{3}t (Avg) | NearMiss<={4}t (Tighten={5}t) | MaxInitStop={6} | DailyPT={7} | FlipPause={8}L/{9}b | MaxPos={10} | Trail=+{11}t ===",
+                    BaseQty, FlatStraddleMaxBars, PartialQty, ProfitTargetTicks, NearMissThresholdTicks, NearMissStopOffsetTicks,
                     MaxInitialStopTicks > 0 ? MaxInitialStopTicks + "t" : "WickOnly",
                     DailyProfitTargetUsd > 0 ? "$" + DailyProfitTargetUsd.ToString("F0") : "OFF",
                     MaxConsecutiveNoPartialLosses, FlipPauseBars, MaxPositionQty, SarTrailTriggerTicks));
@@ -151,6 +157,20 @@ namespace NinjaTrader.NinjaScript.Strategies
                         {
                             flipPauseRemainingBars--;
                             Log(string.Format("FLIP PAUSE COOLDOWN -> {0} bar(s) remaining", flipPauseRemainingBars));
+
+                            if (flipPauseRemainingBars == 0)
+                            {
+                                // Force clean flat state so the next tick immediately submits a fresh straddle
+                                straddleSubmitted    = false;
+                                waitingForFlatCancel = false;
+                                flatStraddleBars     = 0;
+                                openTrackedQty       = 0;
+                                openWeightedCost     = 0;
+                                entryAvgPrice        = 0;
+                                straddleLongOrder    = null;
+                                straddleShortOrder   = null;
+                                Log("FLIP PAUSE COOLDOWN COMPLETE -> Ready to submit fresh flat straddle");
+                            }
                         }
                         return;
                     }
